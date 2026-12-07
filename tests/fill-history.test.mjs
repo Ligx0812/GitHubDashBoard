@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fillStarHistory } from '../scripts/fill-star-history.mjs';
+import { fillStarHistory, historyTiers, rotationSlot } from '../scripts/fill-star-history.mjs';
 import { runScheduledSync as runScheduled } from '../scripts/sync-scheduled.mjs';
 
 const NOW = Date.parse('2026-11-02T00:13:00Z');
@@ -39,6 +39,95 @@ test('分批补齐只请求缺口并遵守整轮预算，固定时钟也能正�
   assert.equal(result.reason, 'request-budget');
   assert.equal(new Set(seen).size, 3);
   assert.ok(saved.length >= 2);
+});
+
+test('单个工程 403 而额度仍充足时，本轮继续补齐而不是整轮判定限流', async () => {
+  let calls = 0;
+  const result = await fillStarHistory(projects(3), cache({}), { now: () => NOW, token: 'test-token',
+    fetchImpl: async url => {
+      calls += 1;
+      if (url.includes('repo-1')) return response(403, { 'x-ratelimit-remaining': '4995', 'x-ratelimit-reset': String((NOW + 3600000) / 1000) }, {});
+      return response();
+    } });
+  assert.equal(calls, 3);                      // 被拒的工程只占一次请求，其余继续
+  assert.notEqual(result.reason, 'rate-limit'); // 协调器据此不再跳过元数据阶段
+  assert.equal(result.updated, 2);
+  assert.equal(result.after.pending, 1);       // 缺口只留下真正被拒的那一个
+});
+
+test('接口周锚点不在 UTC 零点时也能补齐，不被判成 upstream-delay', async () => {
+  const anchor0800 = Date.parse('2026-10-25T08:00:00Z');
+  const weeks0800 = () => Array.from({ length: 6 }, (_, i) => ({ week: (anchor0800 - i * 7 * DAY) / 1000, total: 7, days: Array(7).fill(1) }));
+  const result = await fillStarHistory(projects(2), cache({}), { now: () => NOW,
+    fetchImpl: async () => response(200, {}, weeks0800()) });
+  assert.equal(result.updated, 2);                                 // 此前会被零点硬编码全部拒绝
+  assert.equal(result.after.cutoff, '2026-11-01T08:00:00.000Z');   // 采纳接口自身的日界
+  assert.equal(result.after.pending, 0);
+  assert.notEqual(result.reason, 'upstream-error');
+});
+
+test('元数据阶段撞上全局限额后，本轮不再发历史请求并记为 blocked', async () => {
+  const now = Date.parse('2026-11-02T00:13:00Z');
+  const current = { available: 1, pending: 0, staleWindow: false, cutoff: '2026-11-02T00:00:00.000Z', metadata: { pending: 5 } };
+  const fills = [];
+  const result = await runScheduled({ profile: 'full', now: () => now, inspect: async () => current, report: () => {},
+    fill: async stage => { fills.push('fill'); return { requests: 0, reason: 'complete', before: current, after: current }; },
+    collect: async () => ({ requests: 3, exitCode: 1, snapshot: { sync: { retryAfter: new Date(now + 3600000).toISOString() } } }) });
+  assert.equal(fills.length, 1);                       // 只有 history-before，history-after 被退避挡住
+  const after = result.phases.find(p => p.stage === 'history-after');
+  assert.equal(after.requests, 0);
+  assert.equal(after.reason, 'rate-limit');            // 共享退避，不再撞同一堵墙
+  assert.equal(result.rateLimited, true);
+  assert.equal(result.status, 'blocked');              // 受限是等待而非失败
+  assert.equal(result.exitCode, 0);
+  assert.ok(Date.parse(result.blockedUntil) > now);
+});
+
+test('每日必需集合按榜单相关性分层，历史未知的工程必须留在其中', () => {
+  const now = Date.parse('2026-11-02T00:00:00Z');
+  const base = { activityWindowEnd: '2026-11-02T00:00:00.000Z', monthAdded: 1, weekAdded: 0, prevWeekAdded: 0 };
+  const rows = [
+    { ...base, fullName: 'a/cold', createdAt: '2020-01-01T00:00:00Z' },
+    { ...base, fullName: 'a/hot', createdAt: '2020-01-01T00:00:00Z', weekAdded: 150 },
+    { ...base, fullName: 'a/new', createdAt: '2026-10-20T00:00:00Z' },
+    { ...base, fullName: 'a/unknown', createdAt: '2020-01-01T00:00:00Z', weekAdded: null, activityWindowEnd: null },
+  ];
+  const { daily, rotating } = historyTiers(rows, now);
+  assert.deepEqual(daily.map(p => p.fullName).sort(), ['a/hot', 'a/new', 'a/unknown']);
+  assert.ok(rotating.every(p => !daily.includes(p)));   // 两个集合互斥
+});
+
+test('长尾按三天分区轮转，任一天约轮三分之一且三天全覆盖', () => {
+  const names = Array.from({ length: 300 }, (_, i) => `tail/repo-${i}`);
+  for (const day of [100, 101, 102]) {
+    const bucket = names.filter(name => rotationSlot(name, day));
+    assert.ok(bucket.length > 60 && bucket.length < 140, `第 ${day} 天批次 ${bucket.length}`);
+  }
+  const covered = names.filter(name => [100, 101, 102].some(day => rotationSlot(name, day)));
+  assert.equal(covered.length, 300);
+});
+
+test('当日集合已齐时仍用剩余预算轮转长尾', async () => {
+  const now = Date.parse('2026-11-02T00:13:00Z');
+  const dayIndex = Math.floor(now / DAY);
+  const tail = Array.from({ length: 20 }, (_, i) => `tail/repo-${i}`).find(name => rotationSlot(name, dayIndex));
+  const olderAnchor = Date.parse('2026-10-25T00:00:00Z');   // 最新周止于 11-01，窗口落后一个统计日
+  const olderWeeks = Array.from({ length: 6 }, (_, i) => ({ week: (olderAnchor - i * 7 * DAY) / 1000, total: 7, days: Array(7).fill(1) }));
+  const rows = [
+    { fullName: 'main/repo', githubId: 1, availability: 'available', stars: 100, fetchedAt: new Date(now).toISOString(), createdAt: '2026-10-20T00:00:00Z' },
+    { fullName: tail, githubId: 2, availability: 'available', stars: 100, fetchedAt: new Date(now).toISOString(), createdAt: '2025-01-01T00:00:00Z' },
+  ];
+  const cache = { schemaVersion: 1, repositories: {
+    'main/repo': record('2026-11-02T00:00:00Z'),
+    [tail]: { source: 'github-star-history', fetchedAt: '2026-11-01T23:00:00.000Z', weeks: olderWeeks },
+  }, status: {} };
+  const seen = [];
+  const result = await fillStarHistory(rows, cache, { now: () => now,
+    fetchImpl: async url => { seen.push(new URL(url).pathname); return response(); } });
+  assert.equal(result.before.pending, 0);                     // 当日验收已无缺口
+  assert.equal(result.before.rotating, 1);                    // 长尾只有今天轮到的那一个
+  assert.deepEqual(seen, [`/repos/${tail}/stargazers/history`]); // 只补长尾，不动已齐的当日集合
+  assert.equal(result.updated, 1);
 });
 
 test('404 冷却项不会阻塞其他工程，也不会反复请求', async () => {

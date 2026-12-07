@@ -120,6 +120,61 @@ test('rate limits stop the batch, preserve successful cache, and avoid retry loo
   assert.equal(recovered.status.updated, 1);
 });
 
+test('403 with proven quota cools only that repository instead of aborting the batch', async () => {
+  const called = [];
+  const result = await refreshStarActivity([project('a/one'), project('a/two'), project('a/three')], undefined,
+    { now: () => NOW, token: 'test-token', fetchImpl: async url => {
+      called.push(url);
+      if (url.includes('a/one')) return new Response('{}', { status: 403, headers: { 'x-ratelimit-remaining': '4995', 'x-ratelimit-reset': String((NOW + 3600000) / 1000) } });
+      return ok(weeks());
+    } });
+  assert.equal(called.length, 3);                 // 单个工程的 403 不再中断整批
+  assert.equal(result.status.retryAfter, null);   // 不写全局退避，后续阶段不会被误判 blocked
+  assert.equal(result.status.updated, 2);
+  assert.equal(result.status.failures, 0);        // 仓库级拒绝不是本轮失败信号
+  assert.equal(result.status.historyAttempts['a/one'].errorKind, 'rate-limit');
+  assert.ok(Date.parse(result.status.historyAttempts['a/one'].retryAfter) > NOW + 6 * DAY); // 冷却七天
+  assert.ok(result.repositories['a/two'] && result.repositories['a/three']);
+});
+
+test('451 法务下架按永久不可用处理，冷却七天且不拖停整批', async () => {
+  let calls = 0;
+  const result = await refreshStarActivity([project('a/gone'), project('a/live')], undefined,
+    { now: () => NOW, fetchImpl: async url => {
+      calls += 1;
+      if (url.includes('a/gone')) return new Response('{}', { status: 451, headers: { 'x-ratelimit-remaining': '4800' } });
+      return ok(weeks());
+    } });
+  assert.equal(calls, 2);
+  assert.equal(result.status.updated, 1);
+  assert.equal(result.status.failures, 0);
+  assert.equal(result.status.retryAfter, null);
+  assert.equal(result.status.historyAttempts['a/gone'].errorKind, 'unavailable');
+  assert.ok(Date.parse(result.status.historyAttempts['a/gone'].retryAfter) > NOW + 6 * DAY);
+});
+
+test('缺少 Retry-After 的次级限流仍按整批退避处理', async () => {
+  let calls = 0;
+  const body = JSON.stringify({ message: 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again.' });
+  const result = await refreshStarActivity([project('a/one'), project('a/two')], undefined, { now: () => NOW, token: 'test-token',
+    fetchImpl: async () => { calls += 1; return new Response(body, { status: 403, headers: { 'x-ratelimit-remaining': '4800' } }); } });
+  assert.equal(calls, 1);                                  // 首个次级限流即停机，不连发
+  assert.equal(result.status.updated, 0);
+  assert.equal(result.status.failures, 1);
+  assert.ok(Date.parse(result.status.retryAfter) > NOW);    // 存下全局退避
+});
+
+test('要求窗口按"不早于"比较：晚于要求的完整日被接受，早于要求的才拒绝', async () => {
+  const newer = await refreshStarActivity([project()], undefined, { now: () => NOW,
+    requiredWindowEnd: '2026-09-27T00:00:00.000Z', fetchImpl: async () => ok(weeks()) });
+  assert.equal(newer.status.updated, 1); // 响应日界 09-28 晚于要求 09-27，属于更新的完整日
+  const older = await refreshStarActivity([project('a/other')], undefined, { now: () => NOW,
+    requiredWindowEnd: '2026-09-29T00:00:00.000Z', fetchImpl: async () => ok(weeks()) });
+  assert.equal(older.status.updated, 0);
+  assert.equal(older.status.failures, 1);
+  assert.equal(older.status.historyAttempts['a/other'].errorKind, 'upstream-delay');
+});
+
 test('invalid response does not replace prior records, and batch budgets resume missing records', async () => {
   const projects = [project('a/one'), project('a/two')];
   const calls = [];

@@ -1,4 +1,4 @@
-﻿param([switch]$AllowInteractive, [switch]$RequireCoverage)
+param([switch]$AllowInteractive, [switch]$RequireCoverage)
 
 $ErrorActionPreference = 'Stop'
 $config = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'sync-task-config.psd1')
@@ -45,7 +45,8 @@ if (Test-Path -LiteralPath $statusPath) {
     $coverage = [PSCustomObject]@{At=$latest.at;Status=$latest.status;Complete=$latest.coverageComplete;
         Pending=$latest.completion.pending;Cooldown=$latest.completion.cooldownPending;
         QueuedCandidates=$latest.completion.queuedCandidates;Capacity=$latest.capacityAfter.capacityStatus;
-        RequiredWindows=$latest.capacityAfter.requiredWindows;FinalRound=$latest.finalHistoryRound}
+        RequiredWindows=$latest.capacityAfter.requiredWindows;RemainingWork=$latest.capacityAfter.remainingWork;
+        CanFinishToday=$latest.capacityAfter.canFinishToday;FinalRound=$latest.finalHistoryRound}
 }
 $dailyPath = Join-Path (Split-Path -Parent $PSScriptRoot) '.scratch/scheduled-sync/daily-state.json'
 $daily = $null

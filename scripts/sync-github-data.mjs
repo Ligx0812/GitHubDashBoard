@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { emptyStarActivity, refreshStarActivity, summarizeStarActivity } from '../src/data/star-activity.js';
+import { emptyStarActivity, refreshStarActivity, summarizeStarActivity, limitStopsBatch, quotaFromHeader, isSecondaryRateLimit } from '../src/data/star-activity.js';
 import { discoverySearchPlan, classifyRepositoryDetails, translateWithProvider, withinScope, scopeCutoffMs } from '../src/data/github-data.js';
 import { reconcileRepositoryState } from '../src/data/repository-state.js';
 
@@ -247,10 +247,17 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
         resetAt: resetHeader && Number.isFinite(Number(resetHeader)) ? new Date(Number(resetHeader) * 1000).toISOString() : null };
     }
     if ([401, 403, 429].includes(response.status)) {
-      halted = true;
       const retrySeconds = Number(response.headers.get('retry-after'));
-      retryAfter = retrySeconds > 0 ? new Date(Date.parse(now()) + retrySeconds * 1000).toISOString() : rates[bucket]?.resetAt || null;
-      warn(`GitHub HTTP ${response.status}; collection stopped${retryAfter ? ` until at least ${retryAfter}` : ''}.`);
+      // 只有整批受限才停机：额度耗尽、次级限额或凭据失效。响应头证明额度仍充足时，
+      // 403 属于当前这一个仓库，交给调用方冷却该项；连续 5 次失败仍会整体停机。
+      if (limitStopsBatch({ status: response.status, quotaRemaining: quotaFromHeader(remainingHeader), retryAfterSeconds: retrySeconds,
+        secondary: response.status === 403 && await isSecondaryRateLimit(response) })) {
+        halted = true;
+        retryAfter = retrySeconds > 0 ? new Date(Date.parse(now()) + retrySeconds * 1000).toISOString() : rates[bucket]?.resetAt || null;
+        warn(`GitHub HTTP ${response.status}; collection stopped${retryAfter ? ` until at least ${retryAfter}` : ''}.`);
+      } else {
+        warn(`${path}: GitHub HTTP ${response.status}; cooling this repository down and continuing.`);
+      }
     }
     return response;
   }
@@ -467,12 +474,21 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
     const attemptedAt = iso(now());
     try {
       const response = await request(`/repos/${repo.fullName.split('/').map(encodeURIComponent).join('/')}`, 'core');
-      if (response?.status === 404) {
+      // 404 与 451（法务下架）是仓库级永久状态；403（仓库被拦截）保留可用性但冷却七天。
+      // 三者都不计入"连续失败"：把它们当整批失败信号时，几个永久被封的仓库足以反复打死整轮。
+      if (response?.status === 404 || response?.status === 451) {
         consecutiveFailures = 0;
         unavailable += 1;
         repos.set(repo.fullName.toLowerCase(), { ...repo, availability: 'unavailable', lastAttemptAt: attemptedAt,
-          lastError: 'HTTP 404', nextRetryAt: new Date(Date.parse(attemptedAt) + 7 * DAY_MS).toISOString() });
-        warn(`${repo.fullName}: unavailable through the public API (HTTP 404).`);
+          lastError: `HTTP ${response.status}`, nextRetryAt: new Date(Date.parse(attemptedAt) + 7 * DAY_MS).toISOString() });
+        warn(`${repo.fullName}: unavailable through the public API (HTTP ${response.status}).`);
+        continue;
+      }
+      if (response?.status === 403) {
+        consecutiveFailures = 0;
+        repos.set(repo.fullName.toLowerCase(), { ...repo, lastAttemptAt: attemptedAt, lastError: 'HTTP 403',
+          nextRetryAt: new Date(Date.parse(attemptedAt) + 7 * DAY_MS).toISOString() });
+        warn(`${repo.fullName}: HTTP 403 for this repository; cooling it down for seven days.`);
         continue;
       }
       if (!response?.ok) throw new Error(response ? `HTTP ${response.status}` : 'request budget exhausted');

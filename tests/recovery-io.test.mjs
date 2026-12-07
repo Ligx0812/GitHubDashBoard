@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, exis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { rotateCoverageLog } from '../scripts/sync-scheduled.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'pulse-watch-'));
@@ -52,4 +53,18 @@ test('真实守护重启后保留未来重试点，不请求网络也不覆盖�
   assert.equal(existsSync(join(root, 'network-used')), false);
   assert.equal(JSON.parse(readFileSync(join(root, '.scratch/scheduled-sync/daily-state.json'), 'utf8')).attemptCount, 2);
   assert.equal(readFileSync(join(root, '.scratch/scheduled-sync/latest-status.json'), 'utf8'), '{"status":"failed"}');
+});
+
+test('覆盖日志超过阈值时滚动成交替备份，未超阈值或文件不存在时保持不动', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pulse-coverage-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const log = join(root, 'coverage.jsonl');
+  assert.equal(await rotateCoverageLog(log, 1024), false); // 尚无文件
+  writeFileSync(log, 'x'.repeat(64));
+  assert.equal(await rotateCoverageLog(log, 1024), false);
+  assert.equal(readFileSync(log, 'utf8').length, 64);
+  writeFileSync(log, 'y'.repeat(2048));
+  assert.equal(await rotateCoverageLog(log, 1024), true);
+  assert.equal(existsSync(log), false);                     // 只保留一代备份，不随轮次增长
+  assert.equal(readFileSync(`${log}.prev`, 'utf8').length, 2048);
 });

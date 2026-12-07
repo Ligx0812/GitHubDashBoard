@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fillHistoryFiles, inspectHistoryFiles } from './fill-star-history.mjs';
@@ -7,6 +7,19 @@ import { planRecovery, REGULAR_TIMES } from './recovery-policy.mjs';
 import { acquireSyncLock, releaseSyncLock, runSync, parseArguments, atomicWriteJson } from './sync-github-data.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+// 覆盖日志按行追加且无人回读历史行；超过阈值滚动成一代备份，避免无限增长（曾累积到 532 MB）。
+const COVERAGE_ROTATE_BYTES = 4 * 1024 * 1024;
+
+export async function rotateCoverageLog(path, limit = COVERAGE_ROTATE_BYTES, backupPath = `${path}.prev`) {
+  try {
+    if ((await stat(path)).size <= limit) return false;
+    await rename(path, backupPath);
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
 
 export async function runScheduledSync({ profile = 'hot', budget = 4600, translateLimit = 250, harvest = false,
   maxRuntimeMs = 50 * 60000, now = () => Date.now(), fill = fillHistoryFiles, collect = runSync, report = console.log,
@@ -18,16 +31,28 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
   const capacity = planCapacity(initialState, { budget, now: now(), historyTimes, maxNewPerRound });
   report(JSON.stringify({ stage: 'capacity-preflight', ...capacity }));
   let remaining = capacity.effectiveBudget, exitCode = 0;
+  // 阶段间共享同一个退避时刻：任一阶段撞上全局限额后，后续阶段不应再向任何端点发请求。
+  let blockedUntil = Date.parse(initialState.retryAfter) || NaN;
+  let rateLimited = false;
   const phases = [];
   const metadataDeadline = count => deadlineAt - Math.min(Math.max(0, (deadlineAt - now()) / 3), Math.max(120000, count * 1000));
+  const noteBackoff = at => { const ms = Date.parse(at); if (Number.isFinite(ms) && ms > now()) { blockedUntil = ms; rateLimited = true; } };
   const backfill = async stage => {
     if (remaining <= 0 || now() >= deadlineAt) return;
+    if (blockedUntil > now()) {
+      // 前序阶段已进入全局退避：本轮不再发请求，只记录并交给后续轮次。
+      rateLimited = true;
+      const skipped = { stage, requests: 0, updated: 0, reason: 'rate-limit', blockedUntil: new Date(blockedUntil).toISOString() };
+      phases.push(skipped); report(JSON.stringify(skipped));
+      return skipped;
+    }
     const result = await fill({ maxRequests: remaining, batchSize: 500, maxRuntimeMs: deadlineAt - now(),
       onProgress: progress => report(JSON.stringify({ stage, ...progress })),
     });
     if (result.requests > remaining) throw new Error('历史补齐超出共享预算');
     remaining -= result.requests;
     if (result.reason === 'upstream-error') exitCode = 1;
+    if (result.reason === 'rate-limit') noteBackoff(result.activity?.status?.retryAfter);
     phases.push({ stage, requests: result.requests, updated: result.updated, reason: result.reason, before: result.before, after: result.after });
     report(JSON.stringify(phases.at(-1)));
     return result;
@@ -39,7 +64,7 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
     const names = [...new Set([...historyNames, ...(initialState.metadataPendingRepositories || []).map(p => p.fullName)])];
     const metadataBudget = Math.min(remaining, Math.max(Math.min(300, historyNames.length),
       remaining - Math.min(remaining, Math.ceil(initialState.pending * 1.1))));
-    if (names.length && remaining > 0 && now() < deadlineAt) {
+    if (names.length && remaining > 0 && now() < deadlineAt && !(blockedUntil > now())) {
       const collectDeadline = initialState.pending > 0 ? metadataDeadline(initialState.pending) : deadlineAt;
       const result = await collect({ ...parseArguments([]), discover: false, harvest: false,
         managedHistory: true, checkpoint: true, metadataNames: names, maxNewRepositories: 0,
@@ -55,7 +80,7 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
     initial = await backfill('history-after');
   } else initial = await backfill('history-before');
   // 仅全局限额阻断后续阶段；个别历史失败保留缺口，但不能阻塞元数据与候选发现。
-  if (profile !== 'recovery' && initial?.reason !== 'rate-limit' && remaining > 0 && now() < deadlineAt) {
+  if (profile !== 'recovery' && initial?.reason !== 'rate-limit' && !(blockedUntil > now()) && remaining > 0 && now() < deadlineAt) {
     const admission = planCapacity(await inspect(), { budget, now: now(), historyTimes, maxNewPerRound });
     const canDiscover = profile === 'full' && admission.discoveryLimit > 0;
     const reservedRequests = Math.min(Math.max(0, remaining - 1), (admission.pending || 0) + (canDiscover ? admission.discoveryLimit : 0));
@@ -72,6 +97,8 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
     if (result.requests > options.budget) throw new Error('元数据采集超出共享预算');
     remaining -= result.requests;
     exitCode = Math.max(exitCode, result.exitCode || 0);
+    // 元数据阶段的全局退避同样传导给后续历史阶段，不能让历史继续撞同一堵墙。
+    noteBackoff(result.snapshot?.sync?.retryAfter);
     phases.push({ stage: 'metadata', ...result });
     report(JSON.stringify(phases.at(-1)));
     await backfill('history-after');
@@ -82,13 +109,19 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
   const finalRound = capacity.finalHistoryRound;
   const recovery = planRecovery(finalState, { now: now(), previous: recoveryState,
     lastStartedAt: lastStartedAt || new Date(now()).toISOString(), attempted: profile === 'recovery', before: initialState, regularTimes });
-  const status = exitCode ? 'failed' : capacity.effectiveBudget === 0 || initial?.reason === 'rate-limit' ? 'blocked'
-    : recovery.complete && !completion.queuedCandidates && capacityAfter.capacityStatus === 'sufficient' ? 'complete' : 'partial';
-  if (finalRound && !recovery.complete && !exitCode) exitCode = 2;
+  // 受限轮次是"等待"而不是"失败"：退出码只在执行错误时非零，避免把限额当成故障去补偿。
+  // complete 只看实际的覆盖观测（recovery.complete），不再由容量预检这个"预测"来否决：
+  // 双轴口径下预检长期为 insufficient，若让它参与判定，complete 将永远不可达。
+  const blocked = capacity.effectiveBudget === 0 || rateLimited;
+  const status = blocked ? 'blocked' : exitCode ? 'failed'
+    : recovery.complete && !completion.queuedCandidates ? 'complete' : 'partial';
+  if (rateLimited) exitCode = finalRound ? 2 : 0;
+  else if (finalRound && !recovery.complete && !exitCode) exitCode = 2;
   const summary = { profile, budget, effectiveBudget: capacity.effectiveBudget,
     requests: capacity.effectiveBudget - remaining,
     remaining: budget - (capacity.effectiveBudget - remaining), usableRemaining: remaining,
-    exitCode, status, coverageComplete: completion.complete, finalHistoryRound: finalRound, capacity, capacityAfter, completion, phases,
+    exitCode, status, rateLimited, blockedUntil: Number.isFinite(blockedUntil) ? new Date(blockedUntil).toISOString() : null,
+    coverageComplete: completion.complete, finalHistoryRound: finalRound, capacity, capacityAfter, completion, phases,
     recovery };
   recovery.lastRun = { at: new Date(now()).toISOString(), profile, exitCode, status, requests: summary.requests,
     reasons: phases.map(p => ({ stage: p.stage, reason: p.reason || p.result || null })) };
@@ -104,6 +137,33 @@ export async function saveDailyState(directory, state, previous = null) {
   }
   atomicWriteJson(join(directory, 'daily-state', state.target.slice(0, 10) + '.json'), state);
   atomicWriteJson(join(directory, 'daily-state.json'), state);
+}
+
+async function readJsonFile(path) {
+  try { return JSON.parse(await readFile(path, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
+}
+
+// 只读守护：先无锁判断是否需要采集，不需要时只写诊断状态并立即结束。
+// 以前先占住采集锁再判断，与主轮同分钟触发时（02:15、10:15）会让主轮整轮丢掉。
+async function watchIsDue(directory, options) {
+  const state = await inspectHistoryFiles();
+  const daily = await readJsonFile(join(directory, 'daily-state.json'));
+  const last = await readJsonFile(join(directory, 'last-start.json'));
+  const recovery = planRecovery(state, { previous: daily, lastStartedAt: last?.startedAt, regularTimes: options.regularTimes });
+  if (recovery.due) return true;
+  const latest = await readJsonFile(join(directory, 'daily-state.json'));
+  // 无锁写入前确认没有更新的一轮刚写过，避免把刚完成的状态回退成旧计划。
+  if (!latest?.checkedAt || Date.parse(latest.checkedAt) <= Date.parse(recovery.checkedAt)) {
+    await saveDailyState(directory, recovery, latest || daily);
+  }
+  const event = { at: new Date().toISOString(), stage: 'coverage-watch', target: recovery.target, status: recovery.status,
+    historyPending: recovery.pending, metadataPending: recovery.metadata?.pending || 0,
+    attemptCount: recovery.attemptCount, nextRunAt: recovery.nextRunAt, reason: recovery.reason };
+  await appendFile(join(directory, 'watchdog.jsonl'), JSON.stringify(event) + '\n');
+  console.log(JSON.stringify(event));
+  process.exitCode = 0;
+  return false;
 }
 
 async function main() {
@@ -128,34 +188,16 @@ async function main() {
       else throw new Error('无法识别自动同步参数：' + args[i]);
     }
     if (options.translateLimit !== undefined && (!Number.isSafeInteger(options.translateLimit) || options.translateLimit < 0)) throw new Error('翻译上限无效');
+    const directory = join(ROOT, '.scratch/scheduled-sync');
+    await mkdir(directory, { recursive: true });
+    if (options.watch && !(await watchIsDue(directory, options))) return;
     if (!acquireSyncLock(lock)) console.log('已有采集器运行，本次自动同步跳过。');
     else {
       try {
-        const directory = join(ROOT, '.scratch/scheduled-sync');
-        await mkdir(directory, { recursive: true });
         const startPath = join(directory, 'last-start.json');
-        let last = null;
-        try { last = JSON.parse(await readFile(startPath, 'utf8')); }
-        catch (error) { if (error.code !== 'ENOENT') throw error; }
+        const last = await readJsonFile(startPath);
         const startedAt = new Date().toISOString();
-        let daily = null;
-        try { daily = JSON.parse(await readFile(join(directory, 'daily-state.json'), 'utf8')); }
-        catch (error) { if (error.code !== 'ENOENT') throw error; }
-        if (options.watch) {
-          const state = await inspectHistoryFiles();
-          const recovery = planRecovery(state, { previous: daily, lastStartedAt: last?.startedAt, regularTimes: options.regularTimes });
-          if (!recovery.due) {
-            await saveDailyState(directory, recovery, daily);
-            const event = { at: startedAt, stage: 'coverage-watch', target: recovery.target, status: recovery.status,
-              historyPending: recovery.pending, metadataPending: recovery.metadata?.pending || 0,
-              attemptCount: recovery.attemptCount, nextRunAt: recovery.nextRunAt, reason: recovery.reason };
-            await appendFile(join(directory, 'watchdog.jsonl'), JSON.stringify(event) + '\n');
-            console.log(JSON.stringify(event));
-            process.exitCode = 0;
-            // 无缺口、冷却或主任务保护窗口内：不写实际启动记录，不消耗API预算。
-            return;
-          }
-        }
+        const daily = await readJsonFile(join(directory, 'daily-state.json'));
         const previous = last ? Date.parse(last.startedAt) : null;
         if (last && !Number.isFinite(previous)) throw new Error('上轮启动记录无效，无法确认小时请求间隔');
         // 计划间隔65分钟，实际保护60分钟；余下5分钟容纳进程启动抖动。
@@ -175,8 +217,10 @@ async function main() {
             if (event.stage === 'capacity-preflight') atomicWriteJson(join(directory, 'capacity-preflight.json'), { at: new Date().toISOString(), ...event });
           } });
         }
+        const coveragePath = join(directory, 'coverage.jsonl');
+        await rotateCoverageLog(coveragePath);
         const record = { at: new Date().toISOString(), ...result };
-        await appendFile(join(directory, 'coverage.jsonl'), JSON.stringify(record) + '\n');
+        await appendFile(coveragePath, JSON.stringify(record) + '\n');
         if (result.completion) atomicWriteJson(join(directory, 'latest-status.json'), record);
         if (result.recovery) await saveDailyState(directory, result.recovery, daily);
         process.exitCode = result.exitCode;

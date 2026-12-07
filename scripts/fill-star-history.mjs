@@ -7,16 +7,47 @@ import { acquireSyncLock, releaseSyncLock, atomicWriteJson, resolveToken } from 
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DAY = 86400000;
+// 每日必需集合：只有能进榜的工程才要求当天补齐当期窗口，其余长尾按 3 天分区轮转。
+// 依据实测：飙升榜第 30 名周增约 3,700，阈值 100 已远超榜单需要；新建榜只涉及近 30 天工程。
+// 历史未知（weekAdded 为 null）的工程必须留在每日集合，否则冷启动与过期记录永远补不上。
+const DAILY_ADDED_FLOOR = 100;
+const NEW_COHORT_DAYS = 30;
+const ROTATE_DAYS = 3;
+
+// 稳定分区：同一工程每 ROTATE_DAYS 天轮到一次，且每天的长尾工作量是可预测的 1/3。
+export function rotationSlot(fullName, dayIndex) {
+  let hash = 2166136261;
+  for (let index = 0; index < fullName.length; index += 1) {
+    hash ^= fullName.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % ROTATE_DAYS === ((dayIndex % ROTATE_DAYS) + ROTATE_DAYS) % ROTATE_DAYS;
+}
+
+export function historyTiers(available, now = Date.now()) {
+  const dayIndex = Math.floor(now / DAY);
+  const fresh = project => project.createdAt && now - Date.parse(project.createdAt) <= NEW_COHORT_DAYS * DAY;
+  const active = project => (project.weekAdded !== null && project.weekAdded >= DAILY_ADDED_FLOOR)
+    || (project.prevWeekAdded !== null && project.prevWeekAdded >= DAILY_ADDED_FLOOR);
+  const unknown = project => project.activityWindowEnd === null || project.weekAdded === null;
+  const daily = available.filter(project => fresh(project) || active(project) || unknown(project));
+  const inDaily = new Set(daily.map(project => project.fullName));
+  const rotating = available.filter(project => !inDaily.has(project.fullName) && rotationSlot(project.fullName, dayIndex));
+  return { daily, rotating };
+}
 
 export function historyCoverage(projects, activity, now = Date.now()) {
   const snapshot = assembleSnapshot(projects, { now, starActivity: activity });
   const cutoff = growthWindowEnd(snapshot);
   const staleWindow = !cutoff || now - Date.parse(cutoff) >= DAY;
   const available = snapshot.projects.filter(p => p.availability === 'available');
-  const pending = available.filter(p => staleWindow || p.activityWindowEnd !== cutoff || p.weekAdded === null || p.monthAdded === null);
+  const { daily, rotating } = historyTiers(available, now);
+  const behind = project => staleWindow || project.activityWindowEnd !== cutoff || project.weekAdded === null || project.monthAdded === null;
+  const pending = daily.filter(behind);
+  const rotatingDue = rotating.filter(behind);
   const cooldownPending = pending.filter(p => Date.parse(starCooldown(snapshot.starActivity, p.fullName)) > now).length;
-  return { projects: available, activity: snapshot.starActivity, pending, report: {
-    cutoff, staleWindow, available: available.length, pending: pending.length,
+  return { projects: available, daily, pending, rotating: rotatingDue, activity: snapshot.starActivity, report: {
+    cutoff, staleWindow, available: available.length, required: daily.length, rotating: rotatingDue.length, pending: pending.length,
     cooldownPending, retryablePending: pending.length - cooldownPending,
     weekEligible: snapshot.surgeBoards[0].coverage.eligible,
     monthEligible: snapshot.surgeBoards[1].coverage.eligible,
@@ -38,15 +69,18 @@ export async function inspectHistoryFiles() {
   const coverage = historyCoverage(saved.projects, activity);
   const state = coverage.report;
   const metadataCutoff = Math.floor(Date.now() / DAY) * DAY - 8 * 3600000;
-  const metadataPending = coverage.projects.filter(p => Date.parse(p.fetchedAt) < metadataCutoff || !p.fetchedAt || !p.createdAt);
+  // 元数据验收同样只覆盖每日必需集合：长尾随 3 天轮转变新，不参与当日验收判定。
+  const metadataPending = coverage.daily.filter(p => Date.parse(p.fetchedAt) < metadataCutoff || !p.fetchedAt || !p.createdAt);
   const rates = [activity.status?.rateLimit, saved.rateLimits?.core]
     .filter(q => q && Number.isSafeInteger(q.remaining) && Date.parse(q.resetAt) > Date.now())
     .sort((a, b) => a.remaining - b.remaining);
   const retryAfter = [activity.status?.retryAfter, saved.sync?.retryAfter].filter(x => Number.isFinite(Date.parse(x))).sort().at(-1) || null;
   return { ...state, quota: rates[0] || null, retryAfter,
     queuedCandidates: saved.discoveryQueue?.length || 0,
-    metadata: { cutoff: new Date(metadataCutoff).toISOString(), available: coverage.projects.length,
-      eligible: coverage.projects.length - metadataPending.length, pending: metadataPending.length },
+    metadata: { cutoff: new Date(metadataCutoff).toISOString(), available: coverage.daily.length,
+      total: coverage.projects.length, eligible: coverage.daily.length - metadataPending.length, pending: metadataPending.length },
+    // 这里必须保留完整缺口清单：补偿选仓库、冷却判定与守护去重都用它做决策，截断会削掉恢复吞吐。
+    // 落盘时的抽样发生在 recovery-policy 的计划输出（CANDIDATE_SAMPLE），不要在读取侧裁剪。
     metadataPendingRepositories: metadataPending.map(p => ({ fullName: p.fullName, retryAt: p.nextRetryAt || null })),
     pendingRepositories: coverage.pending.map(p => ({ fullName: p.fullName, githubId: p.githubId,
       retryAt: starCooldown(coverage.activity, p.fullName),
@@ -67,18 +101,23 @@ export async function fillStarHistory(projects, activity = emptyStarActivity(), 
   activity = state.activity;
   const attempted = new Set();
   let requests = 0, updated = 0, failures = 0, reason = 'complete';
-  while (state.pending.length) {
+  // 先消化每日必需集合，再拿剩余预算轮转长尾；长尾落后不阻塞当日验收。
+  while (state.pending.length || state.rotating.length) {
     if (now() - started >= maxRuntimeMs) { reason = 'time-budget'; break; }
     if (requests >= maxRequests) { reason = 'request-budget'; break; }
     if (Date.parse(activity.status?.retryAfter) > now() && (!token || activity.status?.authenticated)) { reason = 'rate-limit'; break; }
-    const candidates = state.pending.filter(p => !attempted.has(p.fullName))
+    const selectable = list => list.filter(p => !attempted.has(p.fullName))
       .filter(p => !(Date.parse(activity.status?.historyUnavailable?.[p.fullName]) > now()))
       .filter(p => !(Date.parse(activity.status?.historyAttempts?.[p.fullName]?.retryAfter) > now()));
+    let candidates = selectable(state.pending);
+    if (!candidates.length) candidates = selectable(state.rotating);
     if (!candidates.length) { reason = 'cooldown-or-upstream-delay'; break; }
     const previous = activity;
     const next = await refreshStarActivity(candidates, activity, {
       token, now, fetchImpl, ttlMs: 0,
-      requiredWindowEnd: new Date(Math.floor(now() / DAY) * DAY).toISOString(),
+      // 日界由接口周时间戳锚定，不能假定 UTC 零点：以当日已有记录的日界作为下界，
+      // 并要求覆盖最新完整统计日，锚点不在零点的合法响应不再被永久判成 upstream-delay。
+      requiredWindowEnd: state.report.cutoff, requireLatestWindow: true,
       limit: Math.min(batchSize, maxRequests - requests),
       maxRuntimeMs: Math.min(5 * 60000, maxRuntimeMs - (now() - started)),
     });

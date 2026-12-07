@@ -8,7 +8,39 @@ const validId = value => Number.isSafeInteger(value) && value > 0;
 const LOW_STAR_STARS = 1000;
 const LOW_STAR_RECORD_MAX_AGE_MS = 36 * 3600000;
 const HISTORY_RETRY_MS = 3600000;
+// 额度接近耗尽即停止发新请求；与"单个工程被拒"区分开，见 limitStopsBatch。
+const HISTORY_RATE_RESERVE = 5;
 export const emptyStarActivity = () => ({ schemaVersion: 1, repositories: {}, status: {} });
+
+// 403 有两种性质：真正的整批限额，和单个仓库或瞬时风控的拒绝。只有前者应当中止本轮，
+// 否则一个仓库被拒就会让本轮剩余预算全部作废（线上曾因此在 54 次请求后整轮告停）。
+export function limitStopsBatch({ status, quotaRemaining = null, retryAfterSeconds = 0, secondary = false }) {
+  if (status === 401 || status === 429) return true;
+  if (status !== 403) return false;
+  if (retryAfterSeconds > 0 || secondary) return true;
+  return quotaRemaining === null || quotaRemaining <= HISTORY_RATE_RESERVE;
+}
+
+// 次级限流（abuse 检测）不保证带 Retry-After，只在响应体里说明；这种 403 同样属于整批受限，
+// 不能当成单个仓库被拒，否则会在冷却期内连发请求且存不下全局退避。
+export async function isSecondaryRateLimit(response) {
+  try { return /secondary rate limit|abuse detection/i.test(await response.text()); } catch { return false; }
+}
+
+// 只有响应自带的额度头能证明额度充足；缺头时不沿用上一条响应或旧缓存里的值。
+export function quotaFromHeader(header) {
+  const text = header === null || header === undefined ? '' : String(header).trim();
+  if (!text) return null;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : null;
+}
+
+// "覆盖最新完整统计日"与锚点时刻无关：窗口终点必须已结束，且距今不足一个统计日。
+// 这样 08:00 结束的统计日与 UTC 零点一样成立，也不必在拿到响应前假定锚点落在零点。
+export function coversLatestWindow(windowEnd, nowMs) {
+  const end = Date.parse(windowEnd);
+  return Number.isFinite(end) && end <= nowMs && nowMs - end < DAY;
+}
 
 export function validateStarWeeks(payload) {
   if (!Array.isArray(payload) || !payload.length || payload.length > 30) throw new Error('GitHub 历史数据为空或格式无效');
@@ -131,7 +163,7 @@ export function mergeStarActivity(before = emptyStarActivity(), next = emptyStar
 
 export async function refreshStarActivity(projects, cache = emptyStarActivity(), {
   token = '', signal, fetchImpl = fetch, now = () => Date.now(), limit = 40, ttlMs = 2 * 3600000,
-  force = false, onProgress, maxRuntimeMs = 90000, requiredWindowEnd = null,
+  force = false, onProgress, maxRuntimeMs = 90000, requiredWindowEnd = null, requireLatestWindow = false,
 } = {}) {
   const start = now();
   const result = { schemaVersion: 1, repositories: { ...cache.repositories }, status: { ...cache.status } };
@@ -251,25 +283,39 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
           resource: response.headers.get('x-ratelimit-resource') || 'core', observedAt: new Date(now()).toISOString() };
       }
       if (!response.ok) {
-        historyAttempts[project.fullName].error = `HTTP ${response.status}`;
-        historyAttempts[project.fullName].errorKind = response.status === 404 ? 'unavailable'
-          : [401, 403, 429].includes(response.status) ? 'rate-limit' : 'http-error';
-        if (response.status === 404) {
+        const status = response.status;
+        historyAttempts[project.fullName].error = `HTTP ${status}`;
+        historyAttempts[project.fullName].errorKind = status === 404 || status === 451 ? 'unavailable'
+          : [401, 403, 429].includes(status) ? 'rate-limit' : 'http-error';
+        if (status === 404) {
           // Permanent state, not a transient failure: cool the name down for
           // seven days and keep serving the rest of the queue.
           historyUnavailable[project.fullName] = new Date(start + 7 * DAY).toISOString();
           message ||= `${project.fullName} 的历史接口返回 404，已暂停七天；其余工程继续`;
           continue;
         }
-        message = `GitHub 历史接口 HTTP ${response.status}${[403, 429].includes(response.status) ? '：访问或请求额度受限，可配置 Token 后刷新' : ''}；保留最近成功缓存`;
-        failures++;
-        historyAttempts[project.fullName].retryAfter = new Date(now() + HISTORY_RETRY_MS).toISOString();
-        if ([401, 403, 429].includes(response.status)) {
-          const seconds = Number(response.headers.get('retry-after'));
-          const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
+        const seconds = Number(response.headers.get('retry-after'));
+        const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
+        // 只有影响整批的限额才中止本轮：额度耗尽、次级限额（带 Retry-After）或凭据失效。
+        const stopsBatch = limitStopsBatch({ status, quotaRemaining: quotaFromHeader(rateRemaining), retryAfterSeconds: seconds,
+          secondary: status === 403 && await isSecondaryRateLimit(response) });
+        if (stopsBatch) {
+          failures++;
+          historyAttempts[project.fullName].retryAfter = new Date(now() + HISTORY_RETRY_MS).toISOString();
+          message = `GitHub 历史接口 HTTP ${status}${[403, 429].includes(status) ? '：访问或请求额度受限，可配置 Token 后刷新' : ''}；保留最近成功缓存`;
           retryAfter = new Date(seconds > 0 ? now() + seconds * 1000 : reset > now() ? reset : now() + 3600000).toISOString();
           break;
         }
+        // 仓库级永久拒绝（403 拦截、451 法务下架）：冷却七天、不计入失败，也不拖停整批。
+        // 把这类按"本轮失败"计数，几个被封仓库就能反复打死整轮。
+        if (status === 403 || status === 451) {
+          historyAttempts[project.fullName].retryAfter = new Date(start + 7 * DAY).toISOString();
+          message ||= `${project.fullName} 的历史接口返回 HTTP ${status}，该仓库暂停七天；其余工程继续`;
+          continue;
+        }
+        failures++;
+        historyAttempts[project.fullName].retryAfter = new Date(now() + HISTORY_RETRY_MS).toISOString();
+        message = `${project.fullName} 的历史接口 HTTP ${status}（其余工程继续）；保留最近成功缓存`;
         if (failures >= 3) break;
         continue;
       }
@@ -278,7 +324,9 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
       const record = { source: 'github-star-history', ...identity, fetchedAt, weeks };
       // Empty/lagging current-week responses must not erase a working cache.
       const summary = summarizeStarActivity(record, { now: now(), createdAt: project.createdAt });
-      if (summary.threeDayAdded === null || (requiredWindowEnd && summary.activityWindowEnd !== requiredWindowEnd)) throw new Error('历史响应未覆盖最近完整统计日');
+      // 既要覆盖最新完整统计日（与锚点无关的新鲜度），也不能比当日已达成的日界更旧。
+      if (summary.threeDayAdded === null || (requireLatestWindow && !coversLatestWindow(summary.activityWindowEnd, now()))
+        || (requiredWindowEnd && summary.activityWindowEnd < requiredWindowEnd)) throw new Error('历史响应未覆盖最近完整统计日');
       if (chooseStarActivityRecord(result.repositories[project.fullName], record, { now: now(), createdAt: project.createdAt, githubId: project.githubId }) !== record) {
         throw new Error('历史响应覆盖退步；保留仍有效的完整历史缓存');
       }
@@ -287,7 +335,7 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
       updated++;
       onProgress?.(result);
       const remaining = response.headers.get('x-ratelimit-remaining');
-      if (remaining !== null && Number(remaining) <= 5) {
+      if (remaining !== null && Number(remaining) <= HISTORY_RATE_RESERVE) {
         message = 'GitHub 历史请求额度接近耗尽；已保存成功结果，稍后继续';
         const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
         retryAfter = new Date(reset > now() ? reset : now() + 3600000).toISOString();

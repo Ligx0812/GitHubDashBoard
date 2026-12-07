@@ -1,5 +1,10 @@
+// "当前完整统计日是否已覆盖"的唯一判据，与补历史共用同一实现。
+import { coversLatestWindow } from '../src/data/star-activity.js';
+
 const MINUTE = 60000;
 const DAY = 86400000;
+// 补偿计划里保留的缺口样本条数；完整数量见 pendingRepositoryCount / pending。
+const CANDIDATE_SAMPLE = 200;
 export const REGULAR_TIMES = ['00:05', '01:10', '02:15', '03:20', '05:30', '08:05', '09:10', '10:15'];
 
 export function planRecovery(state, { now = Date.now(), previous = null, lastStartedAt = null,
@@ -8,7 +13,12 @@ export function planRecovery(state, { now = Date.now(), previous = null, lastSta
   const targetMs = Date.parse(target);
   const sameDay = previous?.target === target;
   const attemptCount = (sameDay ? previous.attemptCount || 0 : 0) + Number(attempted);
-  const historyComplete = !state.staleWindow && state.pending === 0 && state.cutoff === target;
+  // 冷却中的缺口（404/403/451 停用期）保留披露，但不否决当日验收：
+  // 否则一个永久被拒的仓库会让 status 连续七天为 overdue，守护与告警一起空转。
+  const retryablePending = Number.isSafeInteger(state.retryablePending) ? state.retryablePending : state.pending;
+  // 判定"当前统计日是否已完整覆盖"与补历史用的判据同源（coversLatestWindow）：
+  // 日界由接口周时间戳锚定，不能假定 UTC 零点，否则非零点锚点会永远停在 overdue。
+  const historyComplete = !state.staleWindow && retryablePending === 0 && coversLatestWindow(state.cutoff, now);
   const metadataComplete = !(state.metadata?.pending > 0);
   const complete = historyComplete && metadataComplete;
   const remainingWork = state.pending + (state.metadata?.pending || 0);
@@ -18,6 +28,9 @@ export function planRecovery(state, { now = Date.now(), previous = null, lastSta
   const deadlineAt = new Date(targetMs + 4 * 3600000).toISOString(); // 北京时间12:00，逾期仍继续自动重试。
   const common = { target, firstObservedAt: sameDay ? previous.firstObservedAt : new Date(now).toISOString(),
     checkedAt: new Date(now).toISOString(), deadlineAt, complete, historyComplete, metadataComplete, metadata: state.metadata || null, attemptCount, stalledAttempts, remainingWork,
+    // 记录实际统计窗口终点与分层分母：验收键仍是 UTC 日期，锚点非零点或长尾轮转时据此核对。
+    windowEnd: state.cutoff || null, required: state.required ?? null, rotating: state.rotating ?? null,
+    cooldownPending: state.cooldownPending ?? 0, retryablePending,
     lastRun: sameDay ? previous.lastRun || null : null,
     pending: state.pending, available: state.available, queuedCandidates: state.queuedCandidates || 0,
     boards: state.boards || [], overdue: !complete && now >= Date.parse(deadlineAt) };
@@ -42,8 +55,11 @@ export function planRecovery(state, { now = Date.now(), previous = null, lastSta
     .filter(t => t >= next).sort((a, b) => a - b)[0];
   if (upcoming - next < 65 * MINUTE) defer(upcoming + 65 * MINUTE, 'reserve-regular-round');
   return { ...common, status: common.overdue ? 'overdue' : 'retry-pending', due: next <= now,
-    nextRunAt: new Date(next).toISOString(), reason: reasons.at(-1) || 'history-pending',
-    pendingRepositories: candidates };
+    nextRunAt: new Date(next).toISOString(),
+    // 兜底原因按实际剩下的那个轴来写，历史已齐时不再误报 history-pending。
+    reason: reasons.at(-1) || (retryablePending ? 'history-pending' : 'metadata-pending'),
+    // 计划只携带可执行时刻与一段样本；整份缺口清单没有读者，全量内嵌曾把状态文件撑到 2.7 MB。
+    pendingRepositories: candidates.slice(0, CANDIDATE_SAMPLE), pendingRepositoryCount: candidates.length };
 }
 
 function toMinutes(t) { return Number(t.slice(0, 2)) * 60 + Number(t.slice(3)); }

@@ -98,3 +98,37 @@ test('跨统计日保留昨日未完成记录，不能用新日成功抹掉漏�
   assert.equal(old.status, 'missed'); assert.equal(old.complete, false);
   assert.equal(JSON.parse(await readFile(join(root, 'daily-state.json'), 'utf8')).complete, true);
 });
+
+test('日界由接口锚点决定：非零点的完整窗口同样能判定完成，落后一个周期则不放行', () => {
+  const anchored = { available: 10, pending: 0, staleWindow: false, cutoff: '2026-11-10T08:00:00.000Z' };
+  // 09:00 时当日 08:00 已结束，是最新完整窗口；UTC 零点不再参与判定。
+  assert.equal(planRecovery(anchored, { now: Date.parse('2026-11-10T09:00:00Z') }).historyComplete, true);
+  assert.equal(planRecovery(anchored, { now: Date.parse('2026-11-10T09:00:00Z') }).complete, true);
+  // 07:00 时当日 08:00 尚未结束，最新完整窗口仍是前一日 08:00。
+  assert.equal(planRecovery({ ...anchored, cutoff: '2026-11-09T08:00:00.000Z' }, { now: Date.parse('2026-11-10T07:00:00Z') }).complete, true);
+  // 落后一个完整周期时仍未完成：不能因为 staleWindow 阈值尚未触发就宣告完成。
+  assert.equal(planRecovery({ ...anchored, cutoff: '2026-11-09T08:00:00.000Z' }, { now: Date.parse('2026-11-10T09:00:00Z') }).complete, false);
+});
+
+test('冷却中的缺口保留披露但不否决当日验收', () => {
+  const cooled = { available: 100, pending: 2, retryablePending: 0, cooldownPending: 2,
+    staleWindow: false, cutoff: '2026-11-10T00:00:00.000Z' };
+  const plan = planRecovery(cooled, { now: Date.parse('2026-11-10T05:00:00Z') });
+  assert.equal(plan.pending, 2);            // 仍然披露在待补里
+  assert.equal(plan.cooldownPending, 2);
+  assert.equal(plan.retryablePending, 0);
+  assert.equal(plan.historyComplete, true); // 但不阻塞验收，否则单个永久 403 能红七天
+  assert.equal(plan.complete, true);
+  assert.equal(plan.status, 'complete');
+});
+
+test('补偿计划只落缺口样本并保留完整计数，落盘不随缺口线性膨胀', () => {
+  const now = Date.parse('2026-11-10T05:00:00Z');
+  const many = Array.from({ length: 1000 }, (_, i) => ({ fullName: `a/r${i}`, retryAt: null }));
+  const plan = planRecovery({ available: 2000, pending: 1000, staleWindow: false, cutoff: '2026-11-10T00:00:00.000Z',
+    pendingRepositories: many }, { now });
+  assert.equal(plan.pendingRepositories.length, 200);   // 落盘样本有界
+  assert.equal(plan.pendingRepositoryCount, 1000);      // 真实缺口数量不丢
+  assert.equal(plan.pending, 1000);
+  assert.equal(plan.windowEnd, '2026-11-10T00:00:00.000Z');
+});

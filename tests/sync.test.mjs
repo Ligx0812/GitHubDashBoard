@@ -250,6 +250,58 @@ test('secondary-rate-limit retry-after stops immediately and survives the next r
   assert.equal(second.snapshot.sync.requests, 0);
 });
 
+test('单个仓库 403 而额度仍充足时只冷却该仓库，不中止整轮元数据采集', async () => {
+  const calls = [];
+  const result = await syncData(options(registry([project('owner/a'), project('owner/b')]), {
+    fetchImpl: async url => {
+      calls.push(new URL(url).pathname);
+      return url.endsWith('/owner/a')
+        ? response({}, 403, { 'x-ratelimit-remaining': '4995', 'x-ratelimit-reset': String(Date.parse(NOW) / 1000 + 3600), 'x-ratelimit-resource': 'core' })
+        : response(repository('owner/b'));
+    } }));
+  assert.deepEqual(calls, ['/repos/owner/a', '/repos/owner/b']); // 被拒仓库不拖停整轮
+  assert.equal(result.snapshot.sync.refreshed, 1);
+  assert.equal(result.snapshot.sync.retryAfter, null);           // 未写全局退避
+  const cooled = result.snapshot.projects.find(p => p.fullName === 'owner/a');
+  assert.equal(cooled.availability, 'available');                // 失败不覆盖已成功的可用状态
+  assert.match(cooled.lastError, /403/);
+  assert.ok(Date.parse(cooled.nextRetryAt) > Date.parse(NOW));    // 只冷却这一个仓库
+  assert.equal(cooled.fetchedAt, null);                          // 不伪造采样时刻
+});
+
+test('五个永久被封的仓库不会拖停整轮元数据采集', async () => {
+  const names = ['owner/a', 'owner/b', 'owner/c', 'owner/d', 'owner/e', 'owner/f'];
+  const blocked = { 'owner/a': 403, 'owner/b': 403, 'owner/c': 451, 'owner/d': 451, 'owner/e': 403 };
+  const result = await syncData(options(registry(names.map(n => project(n))), {
+    fetchImpl: async url => {
+      const name = new URL(url).pathname.replace('/repos/', '');
+      const status = blocked[name];
+      return status ? response({}, status, { 'x-ratelimit-remaining': '4800', 'x-ratelimit-reset': String(Date.parse(NOW) / 1000 + 3600) })
+        : response(repository('owner/f'));
+    } }));
+  assert.equal(result.snapshot.sync.requests, 6);                // 六项全部尝试，没有第五次就停机
+  assert.equal(result.snapshot.sync.refreshed, 1);
+  assert.equal(result.snapshot.sync.unavailable, 2);             // 451 视为永久不可用
+  const forbidden = result.snapshot.projects.find(p => p.fullName === 'owner/a');
+  assert.equal(forbidden.availability, 'available');             // 403 保留可用性
+  assert.equal(forbidden.lastError, 'HTTP 403');
+  assert.ok(Date.parse(forbidden.nextRetryAt) > Date.parse(NOW) + 6 * 86400000); // 冷却七天
+  assert.equal(result.snapshot.projects.find(p => p.fullName === 'owner/c').availability, 'unavailable');
+});
+
+test('元数据阶段识别无 Retry-After 的次级限流并停机，不当成单仓库失败', async () => {
+  const calls = [];
+  const body = JSON.stringify({ message: 'You have exceeded a secondary rate limit.' });
+  const result = await syncData(options(registry([project('owner/a'), project('owner/b')]), {
+    fetchImpl: async url => {
+      calls.push(new URL(url).pathname);
+      return new Response(body, { status: 403, headers: { 'x-ratelimit-remaining': '4800', 'x-ratelimit-reset': String(Date.parse(NOW) / 1000 + 3600) } });
+    } }));
+  assert.deepEqual(calls, ['/repos/owner/a']);   // 首个次级限流即停机，不连发
+  assert.equal(result.snapshot.sync.refreshed, 0);
+  assert.ok(Date.parse(result.snapshot.sync.retryAfter) > Date.parse(NOW));
+});
+
 test('harvest splits star bands over the page cap and fully paginates each slice', async () => {
   const searches = [];
   // NOW is 2026-09-28, so the scope query must start at 2023-09-28.
