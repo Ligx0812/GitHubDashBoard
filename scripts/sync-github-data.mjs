@@ -777,8 +777,12 @@ export async function runSync(options) {
   }
   console.log(`${options.dry ? 'DRY RUN (no files written): ' : ''}${outcome.snapshot.sync.result}; ${outcome.snapshot.sync.refreshed} repositories collected, ${outcome.snapshot.sync.requests} requests; ${translation.translated} descriptions translated (${translation.pending} pending).`);
   for (const warning of outcome.snapshot.warnings) console.warn(`! ${warning}`);
+  // 阶段间共享退避需要把本轮实际观察到的限额时刻带出去：元数据与官方历史各自的
+  // retryAfter 都要算，协调器据此决定后续阶段是否还要发请求。
+  const retryAfter = [outcome.snapshot.sync.retryAfter, activity.status?.retryAfter]
+    .filter(value => Number.isFinite(Date.parse(value))).sort().at(-1) || null;
   return { requests: activityRequests + outcome.snapshot.sync.requests + probeRequests, exitCode: outcome.exitCode, result: outcome.snapshot.sync.result,
-    unavailable: outcome.snapshot.sync.unavailable, failures: outcome.snapshot.sync.failures };
+    unavailable: outcome.snapshot.sync.unavailable, failures: outcome.snapshot.sync.failures, retryAfter };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

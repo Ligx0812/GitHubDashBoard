@@ -98,7 +98,7 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
     remaining -= result.requests;
     exitCode = Math.max(exitCode, result.exitCode || 0);
     // 元数据阶段的全局退避同样传导给后续历史阶段，不能让历史继续撞同一堵墙。
-    noteBackoff(result.snapshot?.sync?.retryAfter);
+    noteBackoff(result.retryAfter);
     phases.push({ stage: 'metadata', ...result });
     report(JSON.stringify(phases.at(-1)));
     await backfill('history-after');

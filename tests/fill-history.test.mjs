@@ -72,7 +72,7 @@ test('元数据阶段撞上全局限额后，本轮不再发历史请求并记�
   const fills = [];
   const result = await runScheduled({ profile: 'full', now: () => now, inspect: async () => current, report: () => {},
     fill: async stage => { fills.push('fill'); return { requests: 0, reason: 'complete', before: current, after: current }; },
-    collect: async () => ({ requests: 3, exitCode: 1, snapshot: { sync: { retryAfter: new Date(now + 3600000).toISOString() } } }) });
+    collect: async () => ({ requests: 3, exitCode: 1, retryAfter: new Date(now + 3600000).toISOString() }) });
   assert.equal(fills.length, 1);                       // 只有 history-before，history-after 被退避挡住
   const after = result.phases.find(p => p.stage === 'history-after');
   assert.equal(after.requests, 0);
