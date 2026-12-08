@@ -12,7 +12,7 @@ function fixture(t, expired) {
   mkdirSync(join(root, 'src/data'), { recursive: true });
   writeFileSync(join(root, 'package.json'), '{"type":"module"}');
   copyFileSync(new URL('../scripts/sync-github-data.mjs', import.meta.url), join(root, 'scripts/sync-github-data.mjs'));
-  for (const name of ['github-data.js', 'star-activity.js', 'history.js', 'repository-state.js', 'repository-exclusions.js', 'business-verticals.js']) {
+  for (const name of ['github-data.js', 'star-activity.js', 'history.js', 'repository-state.js', 'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js']) {
     copyFileSync(new URL('../src/data/' + name, import.meta.url), join(root, 'src/data', name));
   }
   const old = new Date(Date.now() - 86400000).toISOString();
@@ -80,7 +80,7 @@ test('同一小时内的实际入口重复启动不请求网络，满一小时�
   for (const name of ['sync-github-data.mjs', 'fill-star-history.mjs', 'sync-scheduled.mjs', 'scheduled-policy.mjs', 'recovery-policy.mjs']) {
     copyFileSync(new URL('../scripts/' + name, import.meta.url), join(root, 'scripts', name));
   }
-  for (const name of ['github-data.js', 'star-activity.js', 'history.js', 'repository-state.js', 'repository-exclusions.js', 'business-verticals.js']) {
+  for (const name of ['github-data.js', 'star-activity.js', 'history.js', 'repository-state.js', 'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js']) {
     copyFileSync(new URL('../src/data/' + name, import.meta.url), join(root, 'src/data', name));
   }
   writeFileSync(join(root, 'src/data/github-snapshot.json'), JSON.stringify({ schemaVersion: 1, projects: [{

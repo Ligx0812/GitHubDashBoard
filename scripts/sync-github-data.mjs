@@ -9,6 +9,7 @@ import { emptyStarActivity, refreshStarActivity, summarizeStarActivity, limitSto
 import { discoverySearchPlan, classifyRepositoryDetails, translateWithProvider, withinScope, scopeCutoffMs } from '../src/data/github-data.js';
 import { reconcileRepositoryState } from '../src/data/repository-state.js';
 import { isExcludedRepository } from '../src/data/repository-exclusions.js';
+import { BUSINESS_SEED_REPOSITORIES } from '../src/data/business-seeds.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DAY_MS = 86_400_000;
@@ -180,15 +181,16 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
   now = () => new Date().toISOString(), token = '', limit = 750, budget = 900,
   discover = true, discoveryPages = 2, reserve = 5, maxRuntimeMs = 20 * 60_000, activity = null,
   harvest = false, harvestMinStars = 1000, harvestMaxStars = null, harvestDelayMs = 2200,
-  maxNewRepositories = Infinity, metadataNames = null, onCheckpoint = null, checkpointEvery = 250, discoveryPriority = null } = {}) {
+  maxNewRepositories = Infinity, metadataNames = null, onCheckpoint = null, checkpointEvery = 250, discoveryPriority = null,
+  seedRepositories = [] } = {}) {
   if (!Number.isSafeInteger(checkpointEvery) || checkpointEvery < 1) throw new Error('Invalid checkpoint interval');
   if (maxNewRepositories !== Infinity && (!Number.isSafeInteger(maxNewRepositories) || maxNewRepositories < 0)) throw new Error('Invalid new repository limit');
   if (!snapshot || !Array.isArray(snapshot.projects)) {
     throw new Error('Missing repository registry: src/data/github-snapshot.json');
   }
-  // An empty registry is valid only when discovery (or harvest) can seed it;
+  // An empty registry is valid only when discovery, harvest, or explicit seeds can fill it;
   // a bare refresh of nothing is a misconfiguration.
-  if (!snapshot.projects.length && !discover && !harvest) {
+  if (!snapshot.projects.length && !discover && !harvest && !seedRepositories.length) {
     throw new Error('Missing repository registry: src/data/github-snapshot.json');
   }
   const startedAt = iso(now());
@@ -201,6 +203,16 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
     && !isExcludedRepository(p)
     && (!p.createdAt || withinScope(p.createdAt, Date.parse(startedAt))))
     .map(p => [p.fullName.toLowerCase(), p]));
+  // Exact business seeds are low-volume, whitelisted candidates. They bypass
+  // keyword discovery but still go through the normal public-scope check when
+  // their metadata is fetched; if a previous attempt is cooling down, keep it.
+  const seedKeys = new Set();
+  for (const seed of seedRepositories) {
+    if (!VALID_NAME.test(seed?.fullName || '')) continue;
+    const key = seed.fullName.toLowerCase();
+    seedKeys.add(key);
+    if (!deferred.has(key)) deferred.set(key, { fullName: seed.fullName, discoveredAt: startedAt, lastSeenAt: startedAt });
+  }
   let newlyAdmitted = 0, rejectedCandidates = 0, identityReplacements = 0;
   let nextHistory = initialState.history;
   const nextActivity = initialState.starActivity;
@@ -329,8 +341,9 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
     return true;
   }
   // 先消费已发现但尚未正式收录的候选；重新核实当前公开状态，不伪造采样时间。
-  if ((discover || harvest) && maxNewRepositories > 0) {
+  if ((discover || harvest || seedRepositories.length) && maxNewRepositories > 0) {
     for (const [key, candidate] of [...deferred.entries()]) {
+      if (!discover && !harvest && !seedKeys.has(key)) continue;
       if (newlyAdmitted >= maxNewRepositories || !canRequest('core')) break;
       if (Date.parse(candidate.nextRetryAt) > Date.parse(now())) continue;
       if (ids.has(candidate.githubId) || (repos.has(key) && compatibleCandidate(repos.get(key), candidate))) { deferred.delete(key); continue; }
@@ -674,6 +687,7 @@ export function parseArguments(args) {
     else if (arg === '--retranslate') result.retranslate = true;
     else if (arg === '--history-only') result.historyOnly = true;
     else if (arg === '--harvest') result.harvest = true;
+    else if (arg === '--business-seeds') result.businessSeeds = true;
     else if (['--limit', '--budget', '--discovery-pages', '--translate-limit', '--translate-delay', '--harvest-min', '--harvest-max', '--harvest-delay'].includes(arg)) {
       const value = Number(args[++index]);
       if (!Number.isSafeInteger(value) || value < (arg === '--harvest-delay' ? 0 : 1)) throw new Error(`${arg} requires a positive integer`);
@@ -736,7 +750,7 @@ export async function runSync(options) {
     if (!options.dry) { atomicWriteJson(historyPath, history); atomicWriteJson(snapshotPath, snapshot); }
     return { requests: activityRequests, exitCode: activity.status.failures && !activity.status.updated ? 1 : 0 };
   }
-  const outcome = await syncData({ ...options, maxRuntimeMs: remaining(options.maxRuntimeMs ?? 20 * 60_000), budget: Math.max(0, options.budget - activityRequests), snapshot, history, token, activity,
+  const outcome = await syncData({ ...options, seedRepositories: options.businessSeeds ? BUSINESS_SEED_REPOSITORIES : [], maxRuntimeMs: remaining(options.maxRuntimeMs ?? 20 * 60_000), budget: Math.max(0, options.budget - activityRequests), snapshot, history, token, activity,
     onCheckpoint: options.checkpoint && !options.dry ? async state => {
       atomicWriteJson(historyPath, state.history);
       atomicWriteJson(activityPath, state.starActivity);

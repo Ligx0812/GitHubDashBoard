@@ -16,6 +16,7 @@
   <symbol id="icon-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
   <symbol id="icon-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
   <symbol id="icon-cart" viewBox="0 0 24 24"><circle cx="9" cy="20" r="1.4"/><circle cx="18" cy="20" r="1.4"/><path d="M2.5 3h2l2.2 10.5h11.8l2-7.5H5.5"/></symbol>
+  <symbol id="icon-live" viewBox="0 0 24 24"><rect x="2.5" y="6" width="13.5" height="12" rx="2"/><path d="m16 10 5.5-3v10L16 14"/></symbol>
   <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 7a9 9 0 1 0 1 8M20 3v5h-5"/></symbol>
   <symbol id="icon-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7h.01"/></symbol>
   <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
@@ -37,10 +38,11 @@
     <nav class="nav-group business-group" aria-label="业务观察">
       <div class="nav-label">业务观察</div>
       <a href="#business" class="nav-item business-item" data-view="business"><svg aria-hidden="true"><use href="#icon-cart"/></svg>电商与零售<span class="nav-end" id="businessNavCount">—</span></a>
+      <a href="#livecommerce" class="nav-item live-item" data-view="livecommerce"><svg aria-hidden="true"><use href="#icon-live"/></svg>直播电商<span class="nav-end" id="liveNavCount">—</span></a>
     </nav>
     <nav class="nav-group more-group" aria-label="更多视角">
       <div class="nav-label">扩展</div>
-      <a href="#more" class="nav-item" data-view="more"><svg aria-hidden="true"><use href="#icon-clock"/></svg>更多视角<span class="nav-end">05</span></a>
+      <a href="#more" class="nav-item" data-view="more"><svg aria-hidden="true"><use href="#icon-clock"/></svg>更多视角<span class="nav-end">06</span></a>
     </nav>
     <div class="sidebar-footer">
       <div class="sync-card"><svg aria-hidden="true"><use href="#icon-refresh"/></svg><div><strong>持续观察开源变化</strong><span id="sidebarUpdated">最近采样 —</span></div></div>
@@ -86,7 +88,15 @@
         <div class="ranking-table" id="businessTable"></div>
         <div class="pagination"><span id="businessPageStatus" role="status"></span><div><button class="secondary-button" id="businessPrev">上一页</button><button class="secondary-button" id="businessNext">下一页</button></div></div>
       </section>
-      <div class="section-heading" id="more" tabindex="-1"><div><span class="section-number">05</span><h2>更多视角</h2></div><span>年度总星 · 商机评分 · 每日更新</span></div>
+      <div class="section-heading" id="livecommerce" tabindex="-1"><div><span class="section-number">05</span><h2>直播电商</h2></div><span>近三年创建 · 近两年有维护</span></div>
+      <section class="panel business-panel live-panel" aria-label="直播电商工程">
+        <div class="panel-heading"><div class="ranking-title"><span class="rank-symbol live" aria-hidden="true"><svg><use href="#icon-live"/></svg></span><div><h2>直播电商</h2><span class="panel-subtitle" id="liveSubtitle">近三年创建 · 近两年有维护 · 正在读取…</span></div></div><div class="panel-heading-side"><span class="scope-badge live-scope">近三年</span><span id="liveCount" class="metric-period">—</span></div></div>
+        <p class="panel-note" id="liveNote">正在按直播中控、直播录制、数字人直播与带货内容等信号识别当前样本…</p>
+        <div class="table-guide"><span>仓库 / 描述</span><span>7 日新增 / 总 Stars</span></div>
+        <div class="ranking-table" id="liveTable"></div>
+        <div class="pagination"><span id="livePageStatus" role="status"></span><div><button class="secondary-button" id="livePrev">上一页</button><button class="secondary-button" id="liveNext">下一页</button></div></div>
+      </section>
+      <div class="section-heading" id="more" tabindex="-1"><div><span class="section-number">06</span><h2>更多视角</h2></div><span>年度总星 · 商机评分 · 每日更新</span></div>
       <details class="panel more-panel" id="morePanel"><summary class="more-summary">展开更多视角<svg aria-hidden="true"><use href="#icon-chevron"/></svg></summary>
         <div class="more-body">
           <section class="yearly-panel" aria-label="近三年总星排行榜"><div class="panel-heading"><div><span class="panel-eyebrow">STARS BY CREATION YEAR</span><h2>每年新建工程总星榜</h2></div></div><p class="panel-note">当前 UTC 年及滚动三年窗口内的创建年份，按当前累计 Stars 各取 Top30。领域与搜索筛选后重新排名。</p><div class="yearly-content"><div class="yearly-board" id="yearlyBoard"></div></div></section>

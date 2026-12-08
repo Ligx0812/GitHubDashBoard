@@ -30,6 +30,18 @@ test('same-day samples update their closing value but retain prior UTC day basel
   assert.equal(old['owner/repo']['2026-09-28'], undefined);
 });
 
+test('定向业务种子只在关闭发现时补采白名单，不消耗其他待复核候选', async () => {
+  const seen = [];
+  const snapshot = { ...registry([]), discoveryQueue: [{ fullName: 'other/waiting' }] };
+  const result = await syncData(options(snapshot, {
+    discover: false, limit: 0, budget: 5, seedRepositories: [{ fullName: 'seed/live' }],
+    fetchImpl: async (url) => { seen.push(new URL(url).pathname); return response(repository('seed/live')); },
+  }));
+  assert.deepEqual(seen, ['/repos/seed/live']);
+  assert.ok(result.snapshot.projects.some(p => p.fullName === 'seed/live'));
+  assert.ok(result.snapshot.discoveryQueue.some(p => p.fullName === 'other/waiting'));
+});
+
 test('补偿元数据只请求指定缺口，不消耗预算轮刷其他工程', async () => {
   const seen = [];
   const result = await syncData(options(registry([project('owner/a', OLD), project('owner/b', OLD)]), {

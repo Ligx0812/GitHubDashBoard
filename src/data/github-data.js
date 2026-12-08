@@ -2,7 +2,7 @@ import { DAY_MS, utcDate, validStarCount, calculateGrowth, buildTrendSeries } fr
 import { emptyStarActivity, summarizeStarActivity, buildAddedTrend } from './star-activity.js';
 import { reconcileRepositoryState } from './repository-state.js';
 import { isExcludedRepository } from './repository-exclusions.js';
-import { BUSINESS_VERSION, BUSINESS_VERTICAL_BY_ID, classifyBusinessVerticals } from './business-verticals.js';
+import { BUSINESS_VERSION, BUSINESS_VERTICAL_BY_ID, classifyBusinessVerticals, manualBusinessTags } from './business-verticals.js';
 export { refreshStarActivity, mergeStarActivity, emptyStarActivity, buildAddedTrend } from './star-activity.js';
 export { mergeRepositoryStates } from './repository-state.js';
 export { buildTrendSeries } from './history.js';
@@ -187,12 +187,17 @@ function normalizeProject(project) {
     : classification.tags).slice(0, 3);
   const storedBusiness = project.businessVersion === BUSINESS_VERSION && Array.isArray(project.businessTags)
     ? project.businessTags.filter((tag) => BUSINESS_VERTICAL_BY_ID[tag]) : null;
-  const businessTags = storedBusiness || classifyBusinessVerticals({
+  const classifiedBusiness = storedBusiness ?? classifyBusinessVerticals({
     name: typeof project.name === 'string' ? project.name : fullName.split('/')[1],
     description: project.description,
     descriptionZh: project.descriptionZh,
     topics: project.topics,
   });
+  // 人工白名单与规则结果取并集；白名单只作用于明确的种子仓库，不作为泛化规则。
+  const businessTags = Array.from(new Set([
+    ...classifiedBusiness,
+    ...manualBusinessTags(fullName).filter((tag) => BUSINESS_VERTICAL_BY_ID[tag]),
+  ]));
   const businessLabels = businessTags.map((tag) => BUSINESS_VERTICAL_BY_ID[tag].shortLabel);
   const fetchedAt = timestampOrNull(project.fetchedAt);
   // A legacy registration without a traceable API sampling timestamp stays a

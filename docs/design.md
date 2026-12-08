@@ -153,7 +153,7 @@ status:
 
 快照保存当前规则的 `category`、`categoryTags` 与 `categoryVersion`。标准化时只信任版本一致的自动分类；旧版本或缺失版本会按当前规则重算。`categoryOverride` 是人工覆盖入口，优先于规则结果，次标签仍保留规则推断，便于筛选稳定与语义追溯并存。
 
-业务观察独立于技术分类：`src/data/business-verticals.js` 以 `BUSINESS_VERSION = 3` 维护业务赛道与关键词规则。电商识别按 topics（强/弱）、描述原文与中文译文（取较高分）、仓库名称（词边界）加权，达到 5 分才命中；单次笼统的“e-commerce”提及、插件市场、应用商店、推荐系统名称片段、方法论/课程类内容不构成业务标签。业务栏只展示 `availability=available`、创建时间位于近三年 UTC 滚动窗口、`pushedAt` 位于近两年维护窗口且命中 `businessTags` 的工程，按共同截止日的 7 日官方新增排序；窗口起点与覆盖面在面板中明示，不声称是 GitHub 全站清单。标准化结果写入 `businessTags`、`businessLabels` 与 `businessVersion`，旧版本或缺失版本在装配时重算。
+业务观察独立于技术分类：`src/data/business-verticals.js` 以 `BUSINESS_VERSION = 4` 维护两个业务赛道（电商与零售、直播电商）及各自关键词规则。电商识别按 topics（强/弱）、描述原文与中文译文（取较高分）、仓库名称（词边界）加权，达到 5 分才命中；单次笼统的“e-commerce”提及、插件市场、应用商店、推荐系统名称片段、方法论/课程类内容不构成业务标签。直播电商要求明确的直播业务短语，或“直播行为 + 平台直播”连写；泛直播话题、平台名、OBS/IPTV 类基础设施不单独计分，3D 打印等直播噱头另设负分。两个赛道分别展示 `availability=available`、创建时间位于近三年 UTC 滚动窗口、`pushedAt` 位于近两年维护窗口且命中对应 `businessTags` 的工程，各自按共同截止日的 7 日官方新增排序；窗口起点与覆盖面在面板中明示，不声称是 GitHub 全站清单。`src/data/business-seeds.js` 只保存少量精确种子与人工白名单：种子用于补采当前快照遗漏的明确仓库，白名单只对指定 `fullName` 追加标签，不扩散为泛化规则。标准化结果写入 `businessTags`、`businessLabels` 与 `businessVersion`，旧版本或缺失版本在装配时重算。
 
 ### 官方统计窗口与本地净增
 

@@ -26,7 +26,16 @@ test('电商业务识别只对明确业务信号命中', () => {
   assert.deepEqual(classifyBusinessVerticals({ name: 'flicky', description: 'Yet Another FDroid Client', topics: ['storefront'] }), []);
   assert.deepEqual(classifyBusinessVerticals({ name: 'real-time-recommendation-analytics', description: 'End-to-end retail analytics and recommendation platform.' }), []);
   assert.deepEqual(classifyBusinessVerticals({ name: 'opc-methodology', description: '一人企业方法论，适合自媒体、电商、数字商品。' }), []);
-  assert.deepEqual(classifyBusinessVerticals({ name: 'fideo-live-record', description: '直播录制软件，支持淘宝、京东直播。' }), []);
+  assert.deepEqual(classifyBusinessVerticals({ name: 'fideo-live-record', description: '直播录制软件，支持淘宝、京东直播。' }), ['livecommerce']);
+});
+
+test('直播电商识别不把普通直播或平台名单独算作业务', () => {
+  assert.deepEqual(classifyBusinessVerticals({ name: 'oba-live-tool', description: '多平台直播中控，支持抖音小店、巨量百应，自动发消息和商品弹窗。' }), ['ecommerce', 'livecommerce']);
+  assert.deepEqual(classifyBusinessVerticals({ name: 'LiveStream-Agent-Studio', description: '面向抖音直播电商的本地 AI 工作台。' }), ['livecommerce']);
+  assert.deepEqual(classifyBusinessVerticals({ name: 'Streamer-Sales', description: '带货主播 LLM，商品解说词生成。' }), ['livecommerce']);
+  assert.deepEqual(classifyBusinessVerticals({ name: 'douyin-live-go', description: '抖音直播网页版弹幕解析。' }), ['livecommerce']);
+  assert.deepEqual(classifyBusinessVerticals({ name: 'plain-video-tool', description: 'A generic video player for live streams.' }), []);
+  assert.deepEqual(classifyBusinessVerticals({ name: 'douyin-downloader', description: '抖音视频下载工具。' }), []);
 });
 
 test('业务栏窗口为近三年创建、近两年维护，排除未知时间', () => {
@@ -55,6 +64,16 @@ test('业务栏仅选择可用、近三年创建、近两年有维护、命中�
   assert.deepEqual(selectBusinessProjects(rows, { now: Date.parse(NOW), query: 'fashion' }).map(row => row.fullName), ['fashion/store']);
 });
 
+test('直播电商栏按独立业务标签筛选', () => {
+  const rows = [
+    project({ fullName: 'live/tool', businessTags: ['livecommerce'], businessLabels: ['直播电商'] }),
+    project({ fullName: 'shop/tool', businessTags: ['ecommerce'], businessLabels: ['电商'] }),
+    project({ fullName: 'live/offline', availability: 'unavailable', businessTags: ['livecommerce'] }),
+  ];
+  assert.deepEqual(selectBusinessProjects(rows, { business: 'livecommerce', now: Date.parse(NOW) }).map(row => row.fullName), ['live/tool']);
+  assert.deepEqual(selectBusinessProjects(rows, { business: 'ecommerce', now: Date.parse(NOW) }).map(row => row.fullName), ['shop/tool']);
+});
+
 test('看板装配为近三年电商工程补上业务标签', () => {
   const snapshot = assembleSnapshot([
     project({ description: 'Open-source multi-vendor e-commerce template with checkout.' }),
@@ -62,4 +81,15 @@ test('看板装配为近三年电商工程补上业务标签', () => {
   ], { now: Date.parse(NOW) });
   assert.deepEqual(snapshot.projects.find(row => row.fullName === 'owner/shop').businessTags, ['ecommerce']);
   assert.deepEqual(snapshot.projects.find(row => row.fullName === 'agents/collection').businessTags, []);
+});
+
+test('人工白名单只补充指定直播电商种子，不扩散到普通平台工具', () => {
+  const snapshot = assembleSnapshot([
+    project({ fullName: '3441293738/creatorhub', name: 'creatorhub', description: '多平台内容监控、采集、搬运面板' }),
+    project({ fullName: 'someone/douyin-downloader', name: 'douyin-downloader', description: '抖音视频下载工具' }),
+    project({ fullName: 'lipku/LiveTalking', name: 'LiveTalking', description: 'Real time interactive streaming digital human' }),
+  ], { now: Date.parse(NOW) });
+  assert.deepEqual(snapshot.projects.find(row => row.fullName === '3441293738/creatorhub').businessTags, ['livecommerce']);
+  assert.deepEqual(snapshot.projects.find(row => row.fullName === 'someone/douyin-downloader').businessTags, []);
+  assert.deepEqual(snapshot.projects.find(row => row.fullName === 'lipku/LiveTalking').businessTags, ['livecommerce']);
 });

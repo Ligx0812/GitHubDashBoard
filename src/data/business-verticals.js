@@ -1,6 +1,7 @@
 // 业务观察：独立于技术分类的业务赛道识别。
 // 只在有明确业务信号时归类，避免把「插件市场」「应用商店」等技术词误当成电商。
-export const BUSINESS_VERSION = 3;
+import { BUSINESS_MANUAL_TAGS } from './business-seeds.js';
+export const BUSINESS_VERSION = 4;
 export const BUSINESS_WINDOW_YEARS = 3;
 export const BUSINESS_MAINTENANCE_YEARS = 2;
 
@@ -13,6 +14,15 @@ export const BUSINESS_VERTICALS = Object.freeze([
     windowYears: 3,
     maintenanceYears: 2,
     description: '店铺、商城、订单、履约、选品、支付与电商内容工具',
+  },
+  {
+    id: 'livecommerce',
+    label: '直播电商',
+    shortLabel: '直播电商',
+    color: '#9bb7ff',
+    windowYears: 3,
+    maintenanceYears: 2,
+    description: '直播中控、直播运营、直播录制、数字人直播与带货内容工具',
   },
 ]);
 export const BUSINESS_VERTICAL_BY_ID = Object.fromEntries(BUSINESS_VERTICALS.map(item => [item.id, item]));
@@ -55,6 +65,28 @@ const TEXT_RULES = [
     re: /方法论|教程|课程|电子书|实战手册|methodology|course|ebook/i },
 ];
 
+const LIVE_TOPIC_COMMERCE = new Set([
+  'live-commerce', 'livecommerce', 'live-shopping', 'live-selling', 'live-streaming-ecommerce',
+  '直播电商', '直播带货', '直播中控',
+]);
+const LIVE_TOPIC_GENERIC = new Set([
+  'live', 'streaming', 'live-streaming', 'livestream', 'douyin', 'kuaishou', 'xiaohongshu',
+  'tiktok', '直播',
+]);
+
+// 直播电商的关键词分三档：明确业务短语直接命中；泛直播行为必须有“平台+直播”
+// 连写补足；平台名、直播话题单独不计分，避免把 IPTV、音乐播放器、OBS 混进来。
+const LIVE_TEXT_RULES = [
+  { label: 'live-commerce', weight: 6,
+    re: /直播电商|电商直播|直播带货|直播中控|直播运营|直播复盘|直播转录|直播弹幕|无人直播|数字人直播|直播销售|带货主播|live commerce|live-commerce|livestream commerce|live shopping|live selling|live stream shopping|streamer sales/i },
+  { label: 'live-operations', weight: 3,
+    re: /直播|直播流|直播录制|直播录像|直播监控|直播解析|直播下载|直播推流|live stream|livestream|live-stream|live recorder|live recording|live capture/i },
+  { label: 'live-platform', weight: 3,
+    re: /抖音直播|快手直播|小红书直播|视频号直播|淘宝直播|京东直播|douyin live|kuaishou live|xiaohongshu live|tiktok live/i },
+  { label: 'novelty', weight: -4,
+    re: /3d\s*打印|3d\s*printer|打印头|printer|打印机/i },
+];
+
 // 名称只作为辅助证据：按词边界匹配，避免 recommendation 中的 ecom、small 中的 mall。
 const NAME_RE = /(?:^|[-_.])(commerce|e-?commerce|ecom|retail|checkout|mall)|(?:commerce|ecom|shop|store|cart|checkout)(?:$|[-_.])|电商|商城/i;
 
@@ -63,10 +95,12 @@ function scoreText(text) {
   return TEXT_RULES.reduce((total, rule) => total + (rule.re.test(text) ? rule.weight : 0), 0);
 }
 
-/** 返回命中的业务赛道 ID；目前只有电商。 */
-export function classifyBusinessVerticals(repository = {}) {
-  const topics = (Array.isArray(repository.topics) ? repository.topics : [])
-    .filter(topic => typeof topic === 'string').map(topic => topic.toLowerCase());
+function scoreLiveText(text) {
+  if (typeof text !== 'string' || !text) return 0;
+  return LIVE_TEXT_RULES.reduce((total, rule) => total + (rule.re.test(text) ? rule.weight : 0), 0);
+}
+
+function classifyEcommerce(repository, topics) {
   let score = 0;
   if (topics.some(topic => TOPIC_STRONG.has(topic))) score += 3;
   if (topics.some(topic => TOPIC_WEAK.has(topic))) score += 1;
@@ -77,7 +111,34 @@ export function classifyBusinessVerticals(repository = {}) {
     scoreText(repository.descriptionZh),
   );
   if (typeof repository.name === 'string' && NAME_RE.test(repository.name)) score += 2;
-  return score >= 5 ? ['ecommerce'] : [];
+  return score >= 5;
+}
+
+function classifyLiveCommerce(repository, topics) {
+  let score = 0;
+  if (topics.some(topic => LIVE_TOPIC_COMMERCE.has(topic))) score += 5;
+  if (topics.some(topic => LIVE_TOPIC_GENERIC.has(topic))) score += 1;
+  score = Math.min(score, 6);
+  score += Math.max(
+    scoreLiveText(repository.description),
+    scoreLiveText(repository.descriptionZh),
+  );
+  return score >= 5;
+}
+
+/** 返回命中的业务赛道 ID；一个仓库可以同时属于电商和直播电商。 */
+export function classifyBusinessVerticals(repository = {}) {
+  const topics = (Array.isArray(repository.topics) ? repository.topics : [])
+    .filter(topic => typeof topic === 'string').map(topic => topic.toLowerCase());
+  const verticals = [];
+  if (classifyEcommerce(repository, topics)) verticals.push('ecommerce');
+  if (classifyLiveCommerce(repository, topics)) verticals.push('livecommerce');
+  return verticals;
+}
+
+/** 规则识别之外的人工归类；仅对白名单仓库生效，不会因名称里带平台词而扩散。 */
+export function manualBusinessTags(fullName) {
+  return BUSINESS_MANUAL_TAGS[fullName] || [];
 }
 
 export function businessWindowStart(now = Date.now(), years = BUSINESS_WINDOW_YEARS) {
