@@ -1,7 +1,8 @@
 // 业务观察：独立于技术分类的业务赛道识别。
 // 只在有明确业务信号时归类，避免把「插件市场」「应用商店」等技术词误当成电商。
-export const BUSINESS_VERSION = 2;
-export const BUSINESS_WINDOW_YEARS = 2;
+export const BUSINESS_VERSION = 3;
+export const BUSINESS_WINDOW_YEARS = 3;
+export const BUSINESS_MAINTENANCE_YEARS = 2;
 
 export const BUSINESS_VERTICALS = Object.freeze([
   {
@@ -9,7 +10,8 @@ export const BUSINESS_VERTICALS = Object.freeze([
     label: '电商与零售',
     shortLabel: '电商',
     color: '#f0b36c',
-    windowYears: 2,
+    windowYears: 3,
+    maintenanceYears: 2,
     description: '店铺、商城、订单、履约、选品、支付与电商内容工具',
   },
 ]);
@@ -32,7 +34,9 @@ const TOPIC_WEAK = new Set([
 const TEXT_RULES = [
   { label: 'general', weight: 3, re: /e-?commerce|electronic commerce|电商|电子商务/i },
   { label: 'platform', weight: 5,
-    re: /online (store|shop)|storefront|store front|headless commerce|composable commerce|e-?commerce (platform|website|store|template)|电商平台|商城|店铺|小店|网店|独立站|跨境电商|跨境电子商务|闲鱼|goofish|淘宝|天猫|京东|拼多多/i },
+    re: /online (store|shop)|storefront|store front|headless commerce|composable commerce|e-?commerce (platform|website|store|template)|电商平台|商城|店铺|小店|网店|独立站|跨境电商|跨境电子商务/i },
+  { label: 'marketplace-brand', weight: 3,
+    re: /闲鱼|goofish|淘宝|天猫|京东|拼多多/i },
   { label: 'brand', weight: 4,
     re: /shopify|woocommerce|magento|prestashop|saleor|medusajs|medusa|vendure|sylius|opencart|nopcommerce|spree commerce/i },
   { label: 'marketplace', weight: 4,
@@ -47,6 +51,8 @@ const TEXT_RULES = [
     re: /dropshipping|drop shipping|print on demand|subscription commerce|subscription box|cross-border ecommerce|amazon seller|etsy seller|ebay seller|亚马逊卖家|亚马逊选品|d2c|direct.to.consumer/i },
   { label: 'shopping', weight: 3,
     re: /shopping (experience|platform|agent|for|app)|merchant (agent|commerce|platform)|asin|listing optimization/i },
+  { label: 'methodology', weight: -6,
+    re: /方法论|教程|课程|电子书|实战手册|methodology|course|ebook/i },
 ];
 
 // 名称只作为辅助证据：按词边界匹配，避免 recommendation 中的 ecom、small 中的 mall。
@@ -82,24 +88,35 @@ export function businessWindowStart(now = Date.now(), years = BUSINESS_WINDOW_YE
 
 export function withinBusinessWindow(createdAt, now = Date.now(), years = BUSINESS_WINDOW_YEARS) {
   const created = Date.parse(createdAt);
-  return Number.isFinite(created) && created >= businessWindowStart(now, years);
+  return Number.isFinite(created) && created >= businessWindowStart(now, years) && created <= now;
+}
+
+export function withinMaintenanceWindow(pushedAt, now = Date.now(), years = BUSINESS_MAINTENANCE_YEARS) {
+  const pushed = Date.parse(pushedAt);
+  return Number.isFinite(pushed) && pushed >= businessWindowStart(now, years) && pushed <= now;
 }
 
 export function businessWindowLabel(now = Date.now(), years = BUSINESS_WINDOW_YEARS) {
   return new Date(businessWindowStart(now, years)).toISOString().slice(0, 10);
 }
 
-/** 业务栏的筛选：可用、近两年创建、命中指定业务、匹配搜索词。 */
+export function businessMaintenanceLabel(now = Date.now(), years = BUSINESS_MAINTENANCE_YEARS) {
+  return new Date(businessWindowStart(now, years)).toISOString().slice(0, 10);
+}
+
+/** 业务栏的筛选：可用、近三年创建、近两年有推送维护、命中指定业务、匹配搜索词。 */
 export function selectBusinessProjects(projects, {
-  business = 'ecommerce', query = '', now = Date.now(), years = null,
+  business = 'ecommerce', query = '', now = Date.now(), years = null, maintenanceYears = null,
 } = {}) {
   const vertical = BUSINESS_VERTICAL_BY_ID[business];
   const windowYears = years ?? vertical?.windowYears ?? BUSINESS_WINDOW_YEARS;
+  const activeYears = maintenanceYears ?? vertical?.maintenanceYears ?? BUSINESS_MAINTENANCE_YEARS;
   const term = String(query || '').trim().toLowerCase();
   return (Array.isArray(projects) ? projects : []).filter((project) => {
     if (project.availability !== 'available') return false;
     if (!Array.isArray(project.businessTags) || !project.businessTags.includes(business)) return false;
     if (!withinBusinessWindow(project.createdAt, now, windowYears)) return false;
+    if (!withinMaintenanceWindow(project.pushedAt, now, activeYears)) return false;
     if (!term) return true;
     const haystack = [
       project.fullName, project.name, project.description, project.descriptionZh, project.originalDescription,

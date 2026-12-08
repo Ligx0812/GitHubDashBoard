@@ -1,5 +1,5 @@
 import { CATEGORY_META, NEW_GROWTH_BOARDS, SURGE_BOARDS, growthWindowEnd, selectNewProjectGrowth, selectSurgeProjects, selectYearlyTop30, discoverySearchPlan, assembleSnapshot, fetchGitHubProjects, loadDashboardData, translateProjects, refreshStarActivity, mergeStarActivity, mergeRepositoryStates, emptyStarActivity } from './src/data/github-data.js';
-import { BUSINESS_VERTICALS, businessWindowLabel, selectBusinessProjects } from './src/data/business-verticals.js';
+import { BUSINESS_VERTICALS, businessMaintenanceLabel, businessWindowLabel, selectBusinessProjects } from './src/data/business-verticals.js';
 
 /* ============================================================
  * 常量
@@ -201,13 +201,13 @@ function renderBusiness() {
   const offset = (S.businessPage - 1) * PAGE_SIZE;
   const browse = directoryProjects(list).slice(offset, offset + PAGE_SIZE);
   markup('#businessTable', browse.map((p, i) => row(p, offset + i, 'weekAdded', 'business')).join('') || empty(
-    $('#searchInput').value.trim() ? '当前搜索条件下没有匹配的电商工程。' : '当前样本中还没有近两年创建、可访问的电商工程。',
+    $('#searchInput').value.trim() ? '当前搜索条件下没有匹配的电商工程。' : '当前样本中还没有近三年创建、近两年有维护的电商工程。',
     '暂无电商工程'));
   const filtered = Boolean($('#searchInput').value.trim());
   $('#businessNavCount').textContent = number(all.length);
   $('#businessCount').textContent = filtered ? `${number(list.length)} / 全部 ${number(all.length)} 个` : `全部 ${number(all.length)} 个`;
-  $('#businessSubtitle').textContent = `近两年创建 · 按 7 日新增排序 · 共 ${number(all.length)} 个`;
-  $('#businessNote').textContent = `业务识别基于仓库 topics、描述与名称中的电商关键词（店铺、商城、订单、支付、履约、选品与电商内容工具等）；仅展示 ${businessWindowLabel(Date.now())} 之后创建、当前可访问的已采样工程。覆盖当前样本，不是 GitHub 全站。`;
+  $('#businessSubtitle').textContent = `近三年创建 · 近两年有维护 · 按 7 日新增排序 · 共 ${number(all.length)} 个`;
+  $('#businessNote').textContent = `业务识别基于仓库 topics、描述与名称中的电商关键词（店铺、商城、订单、支付、履约、选品与电商内容工具等）；仅展示 ${businessWindowLabel(Date.now())} 之后创建、且 ${businessMaintenanceLabel(Date.now())} 之后有推送维护、当前可访问的已采样工程。覆盖当前样本，不是 GitHub 全站。`;
   $('#businessPageStatus').textContent = list.length
     ? `第 ${S.businessPage} / ${pages} 页 · ${offset + 1}–${offset + browse.length} / ${number(list.length)} 个` : '0 个工程';
   $('#businessPrev').disabled = S.businessPage <= 1;
