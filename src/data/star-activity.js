@@ -1,5 +1,6 @@
 // GitHub's daily star creations, separate from net changes in total stars.
 // https://docs.github.com/en/rest/activity/starring#get-repository-star-history
+import { isExcludedRepository } from './repository-exclusions.js';
 const DAY = 86400000;
 const NAME = /^[\w.-]+\/[\w.-]+$/;
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -193,7 +194,7 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
   // 身份隔离先于限额检查，避免无法请求时继续展示另一仓库的缓存。
   // A newly supplied token may recover from an unauthenticated quota block.
   if (!force && Date.parse(cache.status?.retryAfter) > start && (!token || cache.status?.authenticated)) return result;
-  const pool = projects.filter(p => NAME.test(p.fullName || '') && p.availability === 'available')
+  const pool = projects.filter(p => NAME.test(p.fullName || '') && p.availability === 'available' && !isExcludedRepository(p))
     .filter(p => !(Date.parse(historyUnavailable[p.fullName]) > start))
     .filter(p => force || recoveringWithToken || !(Date.parse(historyAttempts[p.fullName]?.retryAfter) > start))
     .filter(p => { const previous = result.repositories[p.fullName]; return !previous || start - Date.parse(previous.fetchedAt) >= ttlMs || summarizeStarActivity(previous, { now: start, createdAt: p.createdAt }).monthAdded === null; });

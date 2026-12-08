@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { emptyStarActivity, refreshStarActivity, summarizeStarActivity, limitStopsBatch, quotaFromHeader, isSecondaryRateLimit } from '../src/data/star-activity.js';
 import { discoverySearchPlan, classifyRepositoryDetails, translateWithProvider, withinScope, scopeCutoffMs } from '../src/data/github-data.js';
 import { reconcileRepositoryState } from '../src/data/repository-state.js';
+import { isExcludedRepository } from '../src/data/repository-exclusions.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DAY_MS = 86_400_000;
@@ -92,7 +93,7 @@ export function toSnapshotProject(data, fetchedAt, previous = {}) {
 export async function translateDescriptions(repos, { fetchImpl = fetch, now = () => new Date().toISOString(), limit = 50, activity = null, retranslate = false, delayMs = 0,
   sleepImpl = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)) } = {}) {
   const nowMs = Date.parse(now());
-  const pending = repos.filter((repo) => repo.availability === 'available' && typeof repo.description === 'string' &&
+  const pending = repos.filter((repo) => repo.availability === 'available' && !isExcludedRepository(repo) && typeof repo.description === 'string' &&
     repo.description.trim() && !/[一-龥]/.test(repo.description) &&
     (!repo.descriptionZh || (retranslate && repo.descriptionZhProvider !== 'google')))
     .sort((a, b) => {
@@ -162,6 +163,7 @@ export function buildUpdateQueue(projects, now, { activity = null } = {}) {
     return hours;
   };
   return projects.filter((repo) => VALID_NAME.test(repo.fullName || '') &&
+    !isExcludedRepository(repo) &&
     (!repo.nextRetryAt || Date.parse(repo.nextRetryAt) <= Date.parse(now)))
     .sort((a, b) => needsAvailabilityCheck(b) - needsAvailabilityCheck(a) ||
       (staleness(b) + boost(b)) - (staleness(a) + boost(a)) ||
@@ -191,10 +193,12 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
   }
   const startedAt = iso(now());
   if (!startedAt) throw new Error('Invalid collection time');
-  const initialState = reconcileRepositoryState(snapshot.projects, { history, starActivity: activity || emptyStarActivity(), now: Date.parse(startedAt) });
+  const initialState = reconcileRepositoryState(snapshot.projects.filter(repo => !isExcludedRepository(repo)),
+    { history, starActivity: activity || emptyStarActivity(), now: Date.parse(startedAt) });
   const repos = new Map(initialState.projects.map(repo => [repo.fullName.toLowerCase(), repo]));
   const ids = new Map(initialState.projects.filter(repo => integer(repo.githubId)).map(repo => [repo.githubId, repo]));
   const deferred = new Map((snapshot.discoveryQueue || []).filter(p => VALID_NAME.test(p.fullName || '')
+    && !isExcludedRepository(p)
     && (!p.createdAt || withinScope(p.createdAt, Date.parse(startedAt))))
     .map(p => [p.fullName.toLowerCase(), p]));
   let newlyAdmitted = 0, rejectedCandidates = 0, identityReplacements = 0;
@@ -262,6 +266,8 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
     return response;
   }
   function accept(data, requestedName, fetchedAt) {
+    // 永久排除的工程即使被搜索或收割命中，也不写入注册表或发现队列。
+    if (isExcludedRepository({ fullName: String(data.full_name || requestedName), githubId: integer(data.id) })) return false;
     const requestedKey = requestedName.toLowerCase();
     const incomingId = integer(data.id);
     const requested = repos.get(requestedKey);
@@ -716,7 +722,7 @@ export async function runSync(options) {
   if (!token) console.log('No token: GitHub permits 60 unauthenticated core requests/hour; response headers control this run.');
   let activity = emptyStarActivity();
   try { activity = JSON.parse(readFileSync(activityPath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const reconciled = reconcileRepositoryState(snapshot.projects, { history, starActivity: activity });
+  const reconciled = reconcileRepositoryState(snapshot.projects.filter(repo => !isExcludedRepository(repo)), { history, starActivity: activity });
   snapshot = { ...snapshot, projects: reconciled.projects };
   history = reconciled.history;
   activity = reconciled.starActivity;

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { assembleSnapshot, growthWindowEnd } from '../src/data/github-data.js';
 import { emptyStarActivity, refreshStarActivity } from '../src/data/star-activity.js';
 import { acquireSyncLock, releaseSyncLock, atomicWriteJson, resolveToken } from './sync-github-data.mjs';
+import { isExcludedRepository } from '../src/data/repository-exclusions.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DAY = 86400000;
@@ -40,7 +41,7 @@ export function historyCoverage(projects, activity, now = Date.now()) {
   const snapshot = assembleSnapshot(projects, { now, starActivity: activity });
   const cutoff = growthWindowEnd(snapshot);
   const staleWindow = !cutoff || now - Date.parse(cutoff) >= DAY;
-  const available = snapshot.projects.filter(p => p.availability === 'available');
+  const available = snapshot.projects.filter(p => p.availability === 'available' && !isExcludedRepository(p));
   const { daily, rotating } = historyTiers(available, now);
   const behind = project => staleWindow || project.activityWindowEnd !== cutoff || project.weekAdded === null || project.monthAdded === null;
   const pending = daily.filter(behind);

@@ -334,4 +334,6 @@ Token 仅附加到 GitHub 请求头，浏览器保存在 `sessionStorage`，不�
 
 `recovery-policy.mjs` 为持久化补偿状态机。目标是当前 UTC 完整统计日终点，元数据成功时间须不早于该目标日期的北京时间零点，且具有核验创建时间。`daily-state.json` 分别记录 `historyComplete`、`metadataComplete`、`pending`、`metadata.pending`、`attemptCount`、`stalledAttempts` 和 `nextRunAt`。北京时间12:00未通过验收标记 `overdue`，仍继续重试；切换目标日后将未完成旧日存档为 `missed`，不篡改为成功。`check-sync-task.ps1 -RequireCoverage` 同时核对当前目标日的验收和两项任务配置。
 
+`src/data/repository-exclusions.js` 是永久排除清单，按稳定 `githubId` 与仓库全名双重匹配，改名后也不会重新进入采集。`sync-github-data.mjs` 在注册表载入、发现/打捞接纳、元数据队列和翻译队列中过滤；`fill-star-history.mjs`、`star-activity.js` 与 `github-data.js` 在历史覆盖、星史刷新和看板装配中再次过滤，排除项不参与任何榜单、订阅或扩样。`scripts/prune-excluded-repositories.mjs --apply` 负责从既有快照、星史和活动缓存中清除对应样本及尝试状态。
+
 独立 S4U 每日重复任务每15分钟唤醒覆盖守护，完整时仅检查、不请求、不推进实际启动记录。未齐时等待仓库冷却、全局 Retry-After、真实剩余额度及65分钟实际间隔；补偿不得占用八轮主任务前65分钟。守护轮次与主任务共用锁和4600次预算，关闭发现、打捞和翻译，先复核缺口及每日未核验元数据，再补齐历史。已有完整历史不重复按TTL刷新。无进度等待65/130/260分钟，有进度恢复65分钟；冷却与重置时间可进一步推迟。重启后保留已排好的时刻，轮询不会无限向后滑动重试时间。元数据每250次请求按历史、官方历史、快照顺序保存检查点，中断后从剩余集合恢复。上游延迟保留真实缺口与错误分类，不因提高覆盖率而排除接口仍可用的工程。

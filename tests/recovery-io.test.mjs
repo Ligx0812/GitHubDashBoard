@@ -14,7 +14,7 @@ function fixture(t) {
   writeFileSync(join(root, 'package.json'), '{"type":"module"}');
   for (const n of ['sync-github-data.mjs', 'sync-scheduled.mjs', 'fill-star-history.mjs', 'scheduled-policy.mjs', 'recovery-policy.mjs'])
     copyFileSync(new URL('../scripts/' + n, import.meta.url), join(root, 'scripts', n));
-  for (const n of ['github-data.js', 'star-activity.js', 'history.js', 'repository-state.js'])
+  for (const n of ['github-data.js', 'star-activity.js', 'history.js', 'repository-state.js', 'repository-exclusions.js'])
     copyFileSync(new URL('../src/data/' + n, import.meta.url), join(root, 'src/data', n));
   const now = new Date().toISOString();
   writeFileSync(join(root, 'src/data/github-snapshot.json'), JSON.stringify({ schemaVersion: 1, projects: [{

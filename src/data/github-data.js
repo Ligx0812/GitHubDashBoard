@@ -1,6 +1,7 @@
 import { DAY_MS, utcDate, validStarCount, calculateGrowth, buildTrendSeries } from './history.js';
 import { emptyStarActivity, summarizeStarActivity, buildAddedTrend } from './star-activity.js';
 import { reconcileRepositoryState } from './repository-state.js';
+import { isExcludedRepository } from './repository-exclusions.js';
 export { refreshStarActivity, mergeStarActivity, emptyStarActivity, buildAddedTrend } from './star-activity.js';
 export { mergeRepositoryStates } from './repository-state.js';
 export { buildTrendSeries } from './history.js';
@@ -330,8 +331,8 @@ function sumKnown(projects, field) {
 export function assembleSnapshot(projects, {
   now = Date.now(), history = {}, starActivity = emptyStarActivity(), source = 'cached', fetchedAt = null, coverage = {}, warning = null,
 } = {}) {
-  // 身份与历史先归一，再执行统一收录范围；浏览器增量并集也不能保留超龄工程。
-  const reconciled = reconcileRepositoryState(projects, { history, starActivity, now });
+  // 身份与历史先归一，再执行统一收录范围；浏览器增量并集也不能保留超龄或永久排除的工程。
+  const reconciled = reconcileRepositoryState(projects.filter(project => !isExcludedRepository(project)), { history, starActivity, now });
   history = reconciled.history;
   starActivity = reconciled.starActivity;
   const unique = new Map();
