@@ -51,10 +51,14 @@ if (Test-Path -LiteralPath $statusPath) {
 $dailyPath = Join-Path (Split-Path -Parent $PSScriptRoot) '.scratch/scheduled-sync/daily-state.json'
 $daily = $null
 if (Test-Path -LiteralPath $dailyPath) { $daily = Get-Content -LiteralPath $dailyPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+# ConvertFrom-Json 在 PowerShell 7 会把 ISO 时间转成 DateTime；直接 Parse 会按本地时区解析丢失 Z。
+$todayUtc = (Get-Date).ToUniversalTime().Date
+$coverageDate = if ($coverage) { if ($coverage.At -is [datetime]) { $coverage.At.ToUniversalTime().Date } else { [datetimeoffset]::Parse([string]$coverage.At).UtcDateTime.Date } } else { $null }
+$dailyDate = if ($daily) { if ($daily.target -is [datetime]) { $daily.target.ToUniversalTime().Date } else { [datetimeoffset]::Parse([string]$daily.target).UtcDateTime.Date } } else { $null }
 if ($RequireCoverage -and -not $daily -and (-not $coverage -or -not $coverage.Complete -or
-    ([datetimeoffset]::Parse($coverage.At).UtcDateTime.Date -ne (Get-Date).ToUniversalTime().Date))) { throw '当期历史未确认补齐，请检查latest-status.json和coverage.jsonl' }
+    ($coverageDate -ne $todayUtc))) { throw '当期历史未确认补齐，请检查latest-status.json和coverage.jsonl' }
 if ($RequireCoverage -and $daily -and (-not $daily.complete -or
-    ([datetimeoffset]::Parse($daily.target).UtcDateTime.Date -ne (Get-Date).ToUniversalTime().Date))) { throw '每日验收未通过，请检查daily-state.json' }
+    ($dailyDate -ne $todayUtc))) { throw '每日验收未通过，请检查daily-state.json' }
 [PSCustomObject]@{
     CheckedAt = (Get-Date).ToString('o')
     Name = $task.TaskName
