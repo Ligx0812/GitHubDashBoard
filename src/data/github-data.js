@@ -2,6 +2,7 @@ import { DAY_MS, utcDate, validStarCount, calculateGrowth, buildTrendSeries } fr
 import { emptyStarActivity, summarizeStarActivity, buildAddedTrend } from './star-activity.js';
 import { reconcileRepositoryState } from './repository-state.js';
 import { isExcludedRepository } from './repository-exclusions.js';
+import { BUSINESS_VERSION, BUSINESS_VERTICAL_BY_ID, classifyBusinessVerticals } from './business-verticals.js';
 export { refreshStarActivity, mergeStarActivity, emptyStarActivity, buildAddedTrend } from './star-activity.js';
 export { mergeRepositoryStates } from './repository-state.js';
 export { buildTrendSeries } from './history.js';
@@ -184,6 +185,15 @@ function normalizeProject(project) {
   const categoryTags = (storedCurrent === category && Array.isArray(project.categoryTags)
     ? project.categoryTags.filter((tag) => CATEGORY_BY_ID[tag] && tag !== category)
     : classification.tags).slice(0, 3);
+  const storedBusiness = project.businessVersion === BUSINESS_VERSION && Array.isArray(project.businessTags)
+    ? project.businessTags.filter((tag) => BUSINESS_VERTICAL_BY_ID[tag]) : null;
+  const businessTags = storedBusiness || classifyBusinessVerticals({
+    name: typeof project.name === 'string' ? project.name : fullName.split('/')[1],
+    description: project.description,
+    descriptionZh: project.descriptionZh,
+    topics: project.topics,
+  });
+  const businessLabels = businessTags.map((tag) => BUSINESS_VERTICAL_BY_ID[tag].shortLabel);
   const fetchedAt = timestampOrNull(project.fetchedAt);
   // A legacy registration without a traceable API sampling timestamp stays a
   // candidate. Its imported fields are retained for recovery, not ranked as
@@ -207,6 +217,9 @@ function normalizeProject(project) {
     categoryTagLabels: categoryTags.map((tag) => CATEGORY_BY_ID[tag].label),
     categoryVersion: CATEGORY_VERSION,
     categorySource: override ? 'override' : 'rule',
+    businessTags,
+    businessLabels,
+    businessVersion: BUSINESS_VERSION,
     language: typeof project.language === 'string' ? project.language : null,
     stars: numberOrNull(project.stars),
     forks: numberOrNull(project.forks),
@@ -228,7 +241,7 @@ export function projectMatches(project, { category = 'all', query = '' } = {}) {
   const categoryMatches = selected === 'all' || (selected === 'rust' ? project.language === 'Rust' : project.category === selected);
   const term = String(query).trim().toLowerCase();
   const haystack = [project.fullName, project.name, project.description, project.descriptionZh, project.originalDescription, project.language,
-    project.categoryLabel, ...(project.categoryTagLabels || []), ...(project.topics || [])].filter(Boolean).join(' ').toLowerCase();
+    project.categoryLabel, ...(project.categoryTagLabels || []), ...(project.businessLabels || []), ...(project.topics || [])].filter(Boolean).join(' ').toLowerCase();
   return categoryMatches && (!term || haystack.includes(term));
 }
 

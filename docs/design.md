@@ -153,6 +153,8 @@ status:
 
 快照保存当前规则的 `category`、`categoryTags` 与 `categoryVersion`。标准化时只信任版本一致的自动分类；旧版本或缺失版本会按当前规则重算。`categoryOverride` 是人工覆盖入口，优先于规则结果，次标签仍保留规则推断，便于筛选稳定与语义追溯并存。
 
+业务观察独立于技术分类：`src/data/business-verticals.js` 以 `BUSINESS_VERSION = 2` 维护业务赛道与关键词规则。电商识别按 topics（强/弱）、描述原文与中文译文（取较高分）、仓库名称（词边界）加权，达到 5 分才命中；单次笼统的“e-commerce”提及、插件市场、应用商店、推荐系统名称片段不构成业务标签。业务栏只展示 `availability=available`、创建时间位于近两年 UTC 滚动窗口且命中 `businessTags` 的工程，按共同截止日的 7 日官方新增排序；窗口起点与覆盖面在面板中明示，不声称是 GitHub 全站清单。标准化结果写入 `businessTags`、`businessLabels` 与 `businessVersion`，旧版本或缺失版本在装配时重算。
+
 ### 官方统计窗口与本地净增
 
 官方窗口以接口周时间戳为锚点，截止时刻为 `min(anchor + 7 × DAY, anchor + floor((min(now, fetchedAt) - anchor) / DAY) × DAY)`。这允许周日继续读取刚结束的一周，也保证缓存中的未结束日与占位零不计入。截止时刻距今七天以上则失效；其余缓存明示实际截止时间。`growthWindowEnd` 优先最近的完整日期，并在同一天内采用多数记录的日界；顶部汇总只计算该截止时刻下的记录。历史请求保留新建与已有工程两条交错队列，新建队列优先覆盖近三日已结束统计日的创建候选，避免三日榜被月内热门工程饿死。

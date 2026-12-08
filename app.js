@@ -1,4 +1,5 @@
 import { CATEGORY_META, NEW_GROWTH_BOARDS, SURGE_BOARDS, growthWindowEnd, selectNewProjectGrowth, selectSurgeProjects, selectYearlyTop30, discoverySearchPlan, assembleSnapshot, fetchGitHubProjects, loadDashboardData, translateProjects, refreshStarActivity, mergeStarActivity, mergeRepositoryStates, emptyStarActivity } from './src/data/github-data.js';
+import { BUSINESS_VERTICALS, businessWindowLabel, selectBusinessProjects } from './src/data/business-verticals.js';
 
 /* ============================================================
  * 常量
@@ -6,6 +7,7 @@ import { CATEGORY_META, NEW_GROWTH_BOARDS, SURGE_BOARDS, growthWindowEnd, select
 const DAY = 86400000;
 const PAGE_SIZE = 15;
 const BOARD_PREVIEW = 5;
+const BUSINESS_VERTICAL = BUSINESS_VERTICALS[0];
 
 /* ============================================================
  * 单一状态对象：所有可变状态集中在这里，避免顶层散落 let
@@ -14,6 +16,7 @@ const S = {
   snapshot: null,
   category: 'all',
   browsePage: 1,
+  businessPage: 1,
   activityLimit: 5,
   expandedBoards: { surge: false, new: false },
   openRowDetails: new Set(),
@@ -79,7 +82,14 @@ function projects() {
   const query = $('#searchInput').value.trim().toLowerCase();
   return (S.snapshot?.projects || []).filter((project) => project.availability === 'available')
     .filter((project) => S.category === 'all' || project.category === S.category)
-    .filter((project) => !query || [project.fullName, project.name, project.description, project.descriptionZh, project.originalDescription, project.language, project.categoryLabel, ...(project.categoryTagLabels || []), ...(project.topics || [])].join(' ').toLowerCase().includes(query));
+    .filter((project) => !query || [project.fullName, project.name, project.description, project.descriptionZh, project.originalDescription, project.language, project.categoryLabel, ...(project.categoryTagLabels || []), ...(project.businessLabels || []), ...(project.topics || [])].join(' ').toLowerCase().includes(query));
+}
+function businessProjects() {
+  const projects = S.snapshot?.projects || [];
+  return selectBusinessProjects(projects, { business: BUSINESS_VERTICAL.id, query: $('#searchInput').value, now: Date.now() });
+}
+function allBusinessProjects() {
+  return selectBusinessProjects(S.snapshot?.projects || [], { business: BUSINESS_VERTICAL.id, now: Date.now() });
 }
 const sorted = (list, field, limit) => list.filter((project) => known(project[field])).slice().sort((a, b) => b[field] - a[field] || (b.stars || 0) - (a.stars || 0) || a.fullName.localeCompare(b.fullName)).slice(0, limit);
 function directoryProjects(list) {
@@ -104,15 +114,17 @@ function row(project, index, field = 'stars', scope = 'directory') {
   const originalTooltip = translated && project.description ? ` title="${esc(project.description)}"` : '';
   const categoryChip = project.categoryLabel
     ? `<span class="category-chip" style="--category-color:${esc(project.categoryColor)}">${esc(project.categoryLabel)}</span>` : '';
+  const businessChip = scope === 'business' && project.businessLabels?.length
+    ? `<span class="business-chip">${esc(project.businessLabels[0])}</span>` : '';
   const categoryTags = (project.categoryTagLabels || []).map((label) => `<span class="category-tag">${esc(label)}</span>`).join('');
   const accel = project.accelerating
     ? `<span class="accel-badge" title="本周官方新增达到上周 3 倍以上">${icon('rise')} ${project.accelerationRatio !== null ? `×${project.accelerationRatio >= 10 ? Math.round(project.accelerationRatio) : project.accelerationRatio.toFixed(1)}` : '新爆发'}</span>` : '';
   const baseGrowthLabel = { weekAdded: '7 日新增', monthAdded: '30 日新增', threeDayAdded: '3 日新增', weekStars: '7 日净增', monthStars: '30 日净增' }[field];
-  const staleGrowth = scope === 'directory' && known(project[field]) && project.activityWindowEnd !== growthWindowEnd(S.snapshot);
+  const staleGrowth = (scope === 'directory' || scope === 'business') && known(project[field]) && project.activityWindowEnd !== growthWindowEnd(S.snapshot);
   const growthLabel = staleGrowth ? `缓存 ${baseGrowthLabel} · 截至 ${cutoffLabel(project.activityWindowEnd)}` : baseGrowthLabel;
   return `<article class="repo-row">
     <span class="repo-rank">${String(index + 1).padStart(2, '0')}</span>
-    <div class="repo-details"><div class="repo-name"><a class="repo-link" href="${esc(safeUrl(project))}" target="_blank" rel="noopener noreferrer">${esc(project.fullName)}</a>${accel}</div><div class="repo-desc"${originalTooltip}>${esc(displayDescription)}</div><div class="repo-meta">${categoryChip}<span class="lang-chip">${esc(project.language || '未知语言')}</span><span class="license-chip ${risk ? 'risky' : ''}">${esc(license)}</span></div>
+    <div class="repo-details"><div class="repo-name"><a class="repo-link" href="${esc(safeUrl(project))}" target="_blank" rel="noopener noreferrer">${esc(project.fullName)}</a>${accel}</div><div class="repo-desc"${originalTooltip}>${esc(displayDescription)}</div><div class="repo-meta">${businessChip}${categoryChip}<span class="lang-chip">${esc(project.language || '未知语言')}</span><span class="license-chip ${risk ? 'risky' : ''}">${esc(license)}</span></div>
       <details class="repo-extra" data-project="${esc(project.fullName)}" data-key="${esc(detailKey)}"${S.openRowDetails.has(detailKey) ? ' open' : ''}><summary aria-label="${esc(project.fullName)} 的详情与原文">详情${translated ? '与原文' : ''}${icon('chevron')}</summary><div class="repo-extra-body"><p>${esc(displayDescription)}</p>${translated && project.description ? `<p>原文：${esc(project.description)}</p>` : ''}${categoryTags ? `<div class="repo-meta">${categoryTags}</div>` : ''}<p class="repo-signals">创建于 ${esc(created)} · 采样于 ${esc(sampled)}${translated ? ' · 机器翻译' : ''} · Forks ${number(project.forks)}</p></div></details>
     </div>
     <div class="repo-stats">${growth ? `<span class="delta ${project[field] < 0 ? 'negative' : ''}"><span class="delta-label">${growthLabel}</span>${known(project[field]) ? delta(project[field]) : '—'}</span>` : ''}${field === 'opportunityScore' ? `<span class="score-badge">评分 ${number(project.opportunityScore)}</span>` : ''}<span class="stars">${number(project.stars)} Stars</span><span class="forks">${number(project.forks)} Forks</span></div>
@@ -180,6 +192,29 @@ function renderDirectory(list) {
   $('#loadMore').hidden = pages <= 1;
   $('#previousPage').hidden = pages <= 1;
 }
+function renderBusiness() {
+  const vertical = BUSINESS_VERTICAL;
+  const all = allBusinessProjects();
+  const list = businessProjects();
+  const pages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
+  S.businessPage = Math.min(Math.max(S.businessPage, 1), pages);
+  const offset = (S.businessPage - 1) * PAGE_SIZE;
+  const browse = directoryProjects(list).slice(offset, offset + PAGE_SIZE);
+  markup('#businessTable', browse.map((p, i) => row(p, offset + i, 'weekAdded', 'business')).join('') || empty(
+    $('#searchInput').value.trim() ? '当前搜索条件下没有匹配的电商工程。' : '当前样本中还没有近两年创建、可访问的电商工程。',
+    '暂无电商工程'));
+  const filtered = Boolean($('#searchInput').value.trim());
+  $('#businessNavCount').textContent = number(all.length);
+  $('#businessCount').textContent = filtered ? `${number(list.length)} / 全部 ${number(all.length)} 个` : `全部 ${number(all.length)} 个`;
+  $('#businessSubtitle').textContent = `近两年创建 · 按 7 日新增排序 · 共 ${number(all.length)} 个`;
+  $('#businessNote').textContent = `业务识别基于仓库 topics、描述与名称中的电商关键词（店铺、商城、订单、支付、履约、选品与电商内容工具等）；仅展示 ${businessWindowLabel(Date.now())} 之后创建、当前可访问的已采样工程。覆盖当前样本，不是 GitHub 全站。`;
+  $('#businessPageStatus').textContent = list.length
+    ? `第 ${S.businessPage} / ${pages} 页 · ${offset + 1}–${offset + browse.length} / ${number(list.length)} 个` : '0 个工程';
+  $('#businessPrev').disabled = S.businessPage <= 1;
+  $('#businessNext').disabled = S.businessPage >= pages;
+  $('#businessPrev').hidden = pages <= 1;
+  $('#businessNext').hidden = pages <= 1;
+}
 function renderRankings(list) {
   const surgeConfig = SURGE_BOARDS.find((b) => b.days === S.surgeDays) || SURGE_BOARDS[0];
   const surge = selectSurgeProjects(S.snapshot, { ...surgeConfig, category: S.category, query: $('#searchInput').value });
@@ -220,14 +255,14 @@ function renderAll() {
   const focusedRegion = focusedDetails?.closest('.ranking-table, .activity-list')?.id;
   // 数据补齐会改变上方榜单高度，保持正在阅读的区域在原位置。
   const readingAnchor = S.hasRendered && window.scrollY > 0
-    ? $$('.surge-panel, #rankings, #directory, #morePanel').find(element => element.getBoundingClientRect().bottom > $('.topbar').getBoundingClientRect().bottom)
+    ? $$('.surge-panel, #rankings, #directory, #business, #morePanel').find(element => element.getBoundingClientRect().bottom > $('.topbar').getBoundingClientRect().bottom)
     : null;
   const anchorTop = readingAnchor?.getBoundingClientRect().top;
   S.activityCache = mergeStarActivity(S.activityCache, S.snapshot.starActivity);
   S.snapshot = assembleSnapshot(S.snapshot.projects, { history: S.snapshot.history, starActivity: S.activityCache, fetchedAt: S.snapshot.lastUpdated, source: S.snapshot.source, coverage: S.snapshot.coverage, warning: S.snapshot.warning });
   S.activityCache = S.snapshot.starActivity;
   const list = projects();
-  renderMetrics(list); renderCategories(); renderActivity(list); renderRankings(list);
+  renderMetrics(list); renderCategories(); renderActivity(list); renderRankings(list); renderBusiness();
   if (readingAnchor) {
     const shift = readingAnchor.getBoundingClientRect().top - anchorTop;
     if (Math.abs(shift) > 1) window.scrollBy({ top: shift, behavior: 'instant' });
@@ -296,7 +331,7 @@ $('#refreshButton').addEventListener('click', () => {
   try { const stored = sessionStorage.getItem('githubPulse.token') || ''; if (stored !== S.token) setToken(stored); } catch { /* storage disabled */ }
   refresh();
 });
-function resetBrowsing() { S.browsePage = 1; S.activityLimit = 5; S.expandedBoards.surge = false; S.expandedBoards.new = false; }
+function resetBrowsing() { S.browsePage = 1; S.businessPage = 1; S.activityLimit = 5; S.expandedBoards.surge = false; S.expandedBoards.new = false; }
 $('#searchInput').addEventListener('input', () => { clearTimeout(S.searchTimer); S.searchTimer = setTimeout(() => { resetBrowsing(); renderAll(); }, 150); });
 $('#searchInput').addEventListener('keydown', (event) => { if (event.key === 'Enter') $('#repositoryTable a')?.click(); });
 function changePage(direction) {
@@ -307,6 +342,14 @@ function changePage(direction) {
 }
 $('#loadMore').addEventListener('click', () => changePage(1));
 $('#previousPage').addEventListener('click', () => changePage(-1));
+function changeBusinessPage(direction) {
+  S.businessPage += direction;
+  renderBusiness();
+  $('#business').scrollIntoView?.({ block: 'start' });
+  $('#business').focus({ preventScroll: true });
+}
+$('#businessNext').addEventListener('click', () => changeBusinessPage(1));
+$('#businessPrev').addEventListener('click', () => changeBusinessPage(-1));
 $('#activityExpand').addEventListener('click', () => {
   const count = projects().filter(p => validDate(p.pushedAt) && Date.now() - Date.parse(p.pushedAt) >= 0 && Date.now() - Date.parse(p.pushedAt) <= DAY).length;
   S.activityLimit = S.activityLimit >= count ? 5 : S.activityLimit + 30;
@@ -345,7 +388,7 @@ $('#translateButton').addEventListener('click', async () => {
 /* ============================================================
  * 导航（hash / 滚动 / 响应式）
  * ============================================================ */
-const viewLabels = { surging: '飙升榜', rankings: '新建工程榜', directory: '工程目录', more: '更多视角' };
+const viewLabels = { surging: '飙升榜', rankings: '新建工程榜', directory: '工程目录', business: '电商业务', more: '更多视角' };
 function markNavigation(view) {
   $$('.nav-item[data-view]').forEach((item) => {
     const active = item.dataset.view === view;

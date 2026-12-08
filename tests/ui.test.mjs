@@ -4,12 +4,13 @@ import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import * as data from '../src/data/github-data.js';
+import * as business from '../src/data/business-verticals.js';
 import { previousUtcDate } from '../src/data/history.js';
 
 // Execute the actual application module against a minimal rendering sink.
 // This covers data-to-HTML and failure behavior; browser layout is tested separately.
 const source = (await readFile(new URL('../app.js', import.meta.url), 'utf8'))
-  .replace(/^\s*import\s+\{[^}]+\}\s+from\s+['"][^'"]+['"];?\s*/m, '');
+  .replace(/^\s*import\s+\{[^}]+\}\s+from\s+['"][^'"]+['"];?\s*$/gm, '');
 
 function element() {
   const classes = new Set();
@@ -70,7 +71,7 @@ async function startApp({ projects, history = {}, starActivity = officialHistory
   let loadSaved = async () => data.assembleSnapshot(structuredClone(projects), { history: structuredClone(history), starActivity, source: 'cached' });
   const window = {};
   const context = vm.createContext({
-    ...data, document, window, sessionStorage: storage, localStorage: storage,
+    ...data, ...business, document, window, sessionStorage: storage, localStorage: storage,
     loadDashboardData: (...args) => loadSaved(...args), fetchGitHubProjects: (...args) => fetchLive(...args),
     refreshStarActivity: (...args) => fetchHistory(...args),
     AbortController, setTimeout: (fn, ms) => setTimeout(fn, ms)?.unref?.() ?? 1, clearTimeout: (id) => clearTimeout(id), setInterval: () => 1,
