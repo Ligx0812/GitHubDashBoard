@@ -110,9 +110,9 @@ npm run sync -- --dry --limit 5 --budget 10
 
 长期采集优先使用环境变量 `GITHUB_TOKEN`，未设置时也会尝试现有 `gh auth token`；凭据不写入快照或日志。GitHub 未认证 REST 通常只有 60 次/小时，个人 Token 通常为 5000 次/小时；GitHub Actions 内置 Token 通常为每仓库 1000 次/小时，以实际响应头为准。[官方限额说明](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
 
-`.github/workflows/sync-data.yml` 配置每两小时分批采集（每轮最多 750 个已有仓库，总请求预算 800，另受 API 剩余额度约束）。采集数据不再提交进 Git 仓库：每轮下载上一轮滚动 artifact `github-data-latest`，将包内三个 JSON 恢复到 `src/data` 并校验；采集结束后再次验证文件完整性，以同名 artifact 发布（保留 30 天）。即使采集步骤失败，也保存校验通过的历史与状态，工作流仍报告失败；损坏或缺失文件不发布。仓库不再承担大体积 JSON 的合并与膨胀。浏览器不会把 API 结果自动写回磁盘文件；本机数据以本地采集为准。
+`.github/workflows/sync-data.yml` 配置每两小时分批采集（每轮最多 750 个已有仓库，总请求预算 800，另受 API 剩余额度约束）。采集数据不再提交进 Git 仓库：每轮下载上一轮滚动 artifact `github-data-latest`，将包内三个 JSON 恢复到 `src/data` 并校验；采集结束后再次验证文件完整性，以同名 artifact 发布（保留 30 天）。artifact 同时携带 `src/data/data-manifest.json`（三个 JSON 的字节数与 sha256）：恢复和发布前都按清单逐文件校验，任一文件被截断、替换或遗漏都会失败并给出文件与期望/实际摘要；没有清单的旧 artifact 仍按原规则只做结构校验。即使采集步骤失败，也保存校验通过的历史与状态，工作流仍报告失败；损坏或缺失文件不发布。仓库不再承担大体积 JSON 的合并与膨胀。浏览器不会把 API 结果自动写回磁盘文件；本机数据以本地采集为准。
 
-**可选 SQLite 工作副本（Node 22.13+）**：设置 `GITHUB_PULSE_STORE=sqlite` 后，每轮采集结束把三个 JSON 导入 `src/data/pulse.db` 并逐字节校验；`npm run store import|export|verify|stats` 可手动回填、还原、校验。数据库是本地镜像（已 gitignore），删除后可从 JSON 重建；浏览器、静态服务与 Actions artifact 仍只读 JSON。未设置该变量时行为不变，Node 20 也照常工作。
+**SQLite 主存储（可选，Node 22.13+）**：设置 `GITHUB_PULSE_STORE=sqlite` 后，采集器以 `src/data/pulse.db` 为主工作存储。每次运行只打开一次（打开失败只告警并退回 JSON 模式），数据库非空时直接从库中载入三个数据集，空库时才读 JSON 并冷启动导入一次；之后每个原有写盘点（官方历史刷新、候选探测、可续跑检查点、收尾发布）都双写：先原子替换 JSON，再按数据集事务保存 SQLite（一次事务只替换该数据集的行，其他数据集不受影响）。任一数据库写入失败只告警一次并在本轮剩余时间退回 JSON 模式，绝不影响采集结果；轮次结束只做逐字节核对，不再用 JSON 重新导入数据库，避免旧 JSON 覆盖更新的数据。本地历史补齐（`npm run sync:fill` 与八轮协调器）在启用时同样双写官方历史，避免下一轮从数据库读回旧值。`npm run store import|export|verify|stats` 可手动回填、还原、校验；数据库已 gitignore，删除后可从 JSON 重建。浏览器、静态服务与 Actions artifact 仍只读 JSON。未设置该变量时行为不变，Node 20 也照常工作；从纯 JSON 模式切换到主存储前可先运行 `npm run store import`，确保数据库与 JSON 对齐（数据库非空时以数据库为准）。
 
 **首屏预计算**：`npm run precompute` 复用浏览器同一份装配函数（`assembleSnapshot`），把结果裁剪成页面实际读取的字段，写出 `src/data/precomputed.json`（榜单、指标、分类、业务观察；已 gitignore，本地服务按白名单提供）。页面启动时先读 `precomputed.json` 渲染首屏，再读 `directory.json` 进入**精简模式**：列表、搜索、榜单、业务面板全部可用且不再请求 45 MB 全量 JSON；点击“刷新数据”才进入完整模式（实时采样与历史合并）。两份文件缺失、过期或损坏时自动回退原来的完整加载流程；真实数据上约 552 KB，对应 45 MB 原始 JSON，生成约 2.5 秒，榜单与浏览器现算结果逐项一致（测试覆盖）。页面只使用新鲜度合格的预计算（生成不超过 6 小时、统计日界不超过 2 天），否则跳过并等待全量数据；本机八轮计划任务在每轮采集结束后自动重建，失败只写 `.scratch/scheduled-sync/precompute-error.log`，不影响采集结果。
 
@@ -122,7 +122,7 @@ npm run sync -- --dry --limit 5 --budget 10
 npm test
 ```
 
-CI 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 24 上运行同一套测试；测试不需要安装任何依赖。真实浏览器验收不进 CI，按需运行 `npm run browser:check`（需要本机 Chrome/Edge）。SQLite 工作副本的测试需要 Node 22.13+，旧版本上自动跳过，其余测试不受影响。
+CI 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 24 上运行同一套测试；测试不需要安装任何依赖。真实浏览器验收不进 CI，按需运行 `npm run browser:check`（需要本机 Chrome/Edge）。SQLite 主存储与按数据集写入的测试需要 Node 22.13+，旧版本上自动跳过，其余测试不受影响；清单、artifact 校验与采集器双写测试不依赖数据库版本。
 
 回归测试覆盖精确 UTC 基线、同日/跨日、负净增、缺失字段、加权分类与版本迁移、分类排序、Top10/Top30、真实曲线、API 分页/限额/失败、公开性、续跑和原子保存。
 
@@ -140,7 +140,8 @@ CI 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 
 - `scripts/validate-data-artifact.mjs`：恢复与发布时校验三类 JSON，允许保留失败批次的有效进度。
 - `scripts/serve.mjs`：仅提供页面需要的静态文件，隐藏目录、凭据和脚本不可通过网页读取；为静态资源提供 ETag / Last-Modified，条件请求返回 304。
 - `scripts/prune-run-logs.mjs`：运行日志与覆盖日志备份的保留策略（最近 200 轮 / 14 天，覆盖备份上限 64 MB），计划任务每轮调用。
-- `src/data/pulse-store.mjs`、`scripts/pulse-store.mjs`：三个 JSON 数据集与 SQLite 工作副本之间的导入 / 导出 / 逐字节校验；`npm run store` 是命令行入口。
+- `src/data/pulse-store.mjs`、`scripts/pulse-store.mjs`：三个 JSON 数据集与 SQLite 主存储之间的导入 / 导出 / 逐字节校验，以及采集器使用的按数据集事务写入（`saveSnapshot` / `saveHistory` / `saveActivity`）与 `loadDatasets`；`npm run store` 是命令行入口。
+- `scripts/manifest.mjs`、`src/data/data-manifest.json`：数据清单（`schemaVersion: 1`，固定顺序记录三个 JSON 的 `bytes` 与 `sha256`）；`npm run manifest` 打印清单，`--write` 写入文件，采集器每轮非 dry 结束后自动刷新，artifact 恢复/发布时按清单校验。清单文件已 gitignore。
 - `src/data/precompute.mjs`、`scripts/precompute.mjs`：首屏预计算，把采集数据装配成只含榜单、指标、分类与业务观察的紧凑文件 `src/data/precomputed.json`，以及供精简模式使用的 `src/data/directory.json`（可用工程 + 派生字段）；`npm run precompute` 生成。
 - `serve.mjs` 另提供只读目录分页 API `GET /api/directory?page=&pageSize=&category=&query=`（与页面同一套排序/筛选，供精简模式按页取数）。
 - `scripts/status.mjs`：运行状态汇总（采集时间、覆盖率、预计算/目录年龄与体积、调度任务、健康原因）；`npm run status` 打印，`npm run status -- --write` 写入 `src/data/status.json`（本机八轮任务采集后自动刷新，本地服务按白名单提供）。

@@ -589,22 +589,117 @@ export function atomicWriteJson(path, value) {
   }
 }
 
-// 可选 SQLite 镜像：GITHUB_PULSE_STORE=sqlite 时，每轮采集结束把三个 JSON 导入
-// src/data/pulse.db 并逐字节校验；浏览器、静态服务和 Actions artifact 仍只读 JSON。
-// 数据库损坏或与 JSON 不一致时只告警并把退出码置 1，不阻塞本轮采集结果。
-async function mirrorStoreIfEnabled() {
-  if (process.env.GITHUB_PULSE_STORE !== 'sqlite') return null;
+// SQLite 主存储（GITHUB_PULSE_STORE=sqlite）：采集期间三个数据集同时写入
+// src/data/pulse.db，JSON 仍是浏览器、静态服务与 Actions artifact 的交换格式。
+// 打开失败或任意一次写入失败都只告警一次，并在本轮剩余时间退回 JSON 模式，
+// 绝不让存储问题打断采集或伪造采集结果。
+function createPrimaryStoreHandle(store, warn) {
+  let enabled = true;
+  let warned = false;
+  const disable = (action, error) => {
+    enabled = false;
+    if (!warned) {
+      warned = true;
+      warn(`! SQLite ${action} failed (${error.message}); continuing in JSON mode for the rest of this run.`);
+    }
+    return false;
+  };
+  const persist = (action, operation) => {
+    if (!enabled) return false;
+    try { operation(); return true; }
+    catch (error) { return disable(action, error); }
+  };
+  return {
+    store,
+    get enabled() { return enabled; },
+    /** 数据库里的初始数据集；空库、内容不完整或不可解析时返回 null，让调用方回退到 JSON。 */
+    load() {
+      if (!enabled) return null;
+      try { return store.loadDatasets(); }
+      catch (error) { disable('read', error); return null; }
+    },
+    /** 首次启用时用 JSON 冷启动数据库；三个数据集各自一个事务。 */
+    seed({ snapshot, history, activity }) {
+      return persist('seed', () => {
+        store.saveSnapshot(snapshot);
+        store.saveHistory(history);
+        store.saveActivity(activity);
+      });
+    },
+    saveSnapshot(snapshot) { return persist('snapshot write', () => store.saveSnapshot(snapshot)); },
+    saveHistory(history) { return persist('history write', () => store.saveHistory(history)); },
+    saveActivity(activity) { return persist('activity write', () => store.saveActivity(activity)); },
+    async verify() {
+      if (!enabled) return null;
+      try { return await store.verifyJson(); }
+      catch (error) { disable('verify', error); return null; }
+    },
+    close() {
+      try { store.close(); }
+      catch (error) { warn(`! SQLite close failed (${error.message}).`); }
+    },
+  };
+}
+
+/**
+ * 按 GITHUB_PULSE_STORE=sqlite 打开主存储；未启用或打开失败返回 null（调用方走 JSON 模式）。
+ * storeModule 仅供测试注入假模块；生产路径动态加载真实的 pulse-store。
+ */
+export async function openPrimaryStore({ root = ROOT, env = process.env, warn = console.warn, storeModule = null } = {}) {
+  if (env.GITHUB_PULSE_STORE !== 'sqlite') return null;
+  try {
+    const module = storeModule ?? await import('../src/data/pulse-store.mjs');
+    const store = await module.openPulseStore({ root });
+    return createPrimaryStoreHandle(store, warn);
+  } catch (error) {
+    warn(`! SQLite primary store unavailable (${error.message}); this run uses JSON only.`);
+    return null;
+  }
+}
+
+/**
+ * 主存储模式下不再把 JSON 重新导入 SQLite（那会用旧 JSON 覆盖更新的数据库），
+ * 只逐字节核对两边；存储从未打开时保留旧的镜像行为，失败仍只告警。
+ */
+export async function verifyStoreIfEnabled(primary = null, { root = ROOT, env = process.env } = {}) {
+  if (env.GITHUB_PULSE_STORE !== 'sqlite') return null;
+  if (primary) {
+    const verification = await primary.verify();
+    if (verification?.ok) return verification;
+    if (verification) {
+      console.warn('! SQLite primary store does not match the JSON files; run `npm run store:verify`.');
+      process.exitCode = 1;
+    }
+    return verification;
+  }
   try {
     const { mirrorJsonToStore } = await import('../src/data/pulse-store.mjs');
-    const result = await mirrorJsonToStore({ root: ROOT });
+    const result = await mirrorJsonToStore({ root });
     console.log(JSON.stringify({ stage: 'store-mirror', verified: result.verification.ok, ...result.imported }));
     if (!result.verification.ok) {
       console.warn('! SQLite mirror does not match the JSON files; run `npm run store:verify`.');
       process.exitCode = 1;
     }
-    return result;
+    return result.verification;
   } catch (error) {
     console.warn(`! SQLite mirror skipped: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * 每轮完成的非 dry 采集后刷新数据清单（三个 JSON 的字节数与 sha256，best effort）。
+ * 清单必须与本轮写出的文件一致，否则下一次 artifact 校验会把有效进度判成损坏。
+ */
+export async function writeDataManifest({ root = ROOT, dry = false, log = console.log, warn = console.warn } = {}) {
+  if (dry) return null;
+  try {
+    const { writeManifest } = await import('./manifest.mjs');
+    const { path, manifest } = await writeManifest({ root });
+    log(JSON.stringify({ stage: 'manifest', path, files: manifest.files.length }));
+    return manifest;
+  } catch (error) {
+    warn(`! Data manifest skipped: ${error.message}`);
     return null;
   }
 }
@@ -741,6 +836,16 @@ async function main() {
 }
 
 export async function runSync(options) {
+  // SQLite 主存储：整轮采集共用一个连接，任何出口（含异常）都保证关闭。
+  const primary = await openPrimaryStore({ root: ROOT });
+  try {
+    return await runSyncWithStore(options, primary);
+  } finally {
+    primary?.close();
+  }
+}
+
+async function runSyncWithStore(options, primary) {
   const remaining = maximum => Math.max(0, Math.min(maximum, (options.deadlineAt ?? Infinity) - Date.now()));
   const snapshotPath = join(ROOT, 'src/data/github-snapshot.json');
   const historyPath = join(ROOT, 'src/data/star-history.json');
@@ -748,14 +853,25 @@ export async function runSync(options) {
   // Data files are local-only (gitignored); a fresh checkout or CI runner
   // starts from an empty registry and rebuilds through discovery.
   let snapshot = { schemaVersion: 1, projects: [] };
-  try { snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  if (!Array.isArray(snapshot.projects)) snapshot.projects = [];
   let history = {};
-  try { history = JSON.parse(readFileSync(historyPath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  let activity = emptyStarActivity();
+  // DB 主模式优先使用数据库里的当前数据；空库、内容不完整或不可解析时才读 JSON，
+  // 并在第一次写入前把 JSON 冷启动进数据库。
+  const stored = primary?.load() ?? null;
+  if (stored) {
+    snapshot = stored.snapshot;
+    history = stored.history;
+    activity = stored.activity;
+    console.log(JSON.stringify({ stage: 'store-primary', source: 'sqlite', dbPath: primary.store.dbPath }));
+  } else {
+    try { snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!Array.isArray(snapshot.projects)) snapshot.projects = [];
+    try { history = JSON.parse(readFileSync(historyPath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    try { activity = JSON.parse(readFileSync(activityPath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (primary && !options.dry) primary.seed({ snapshot, history, activity });
+  }
   const token = resolveToken();
   if (!token) console.log('No token: GitHub permits 60 unauthenticated core requests/hour; response headers control this run.');
-  let activity = emptyStarActivity();
-  try { activity = JSON.parse(readFileSync(activityPath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const reconciled = reconcileRepositoryState(snapshot.projects.filter(repo => !isExcludedRepository(repo)), { history, starActivity: activity });
   snapshot = { ...snapshot, projects: reconciled.projects };
   history = reconciled.history;
@@ -764,23 +880,40 @@ export async function runSync(options) {
   if (!options.managedHistory) activity = await refreshStarActivity(snapshot.projects, activity, { token,
     limit: Math.min(options.limit, options.historyOnly ? options.budget : Math.floor(options.budget / 3)), maxRuntimeMs: remaining(5 * 60_000) });
   const activityRequests = activity.status.attemptedAt === activityBefore.status?.attemptedAt ? 0 : activity.status.requests || 0;
-  if (!options.dry) atomicWriteJson(activityPath, activity);
+  if (!options.dry) {
+    atomicWriteJson(activityPath, activity);
+    primary?.saveActivity(activity);
+  }
   console.log(`Official star history: ${activityRequests} requests; ${activity.status.message || 'cache ready'}`);
   if (options.historyOnly) {
-    if (!options.dry) { atomicWriteJson(historyPath, history); atomicWriteJson(snapshotPath, snapshot); await mirrorStoreIfEnabled(); }
+    if (!options.dry) {
+      atomicWriteJson(historyPath, history);
+      atomicWriteJson(snapshotPath, snapshot);
+      primary?.saveHistory(history);
+      primary?.saveSnapshot(snapshot);
+      await verifyStoreIfEnabled(primary);
+      await writeDataManifest();
+    }
     return { requests: activityRequests, exitCode: activity.status.failures && !activity.status.updated ? 1 : 0 };
   }
   const outcome = await syncData({ ...options, seedRepositories: options.businessSeeds ? BUSINESS_SEED_REPOSITORIES : [], maxRuntimeMs: remaining(options.maxRuntimeMs ?? 20 * 60_000), budget: Math.max(0, options.budget - activityRequests), snapshot, history, token, activity,
     onCheckpoint: options.checkpoint && !options.dry ? async state => {
       atomicWriteJson(historyPath, state.history);
       atomicWriteJson(activityPath, state.starActivity);
-      atomicWriteJson(snapshotPath, { ...snapshot, projects: state.projects, rateLimits: state.rateLimits,
+      const checkpointSnapshot = { ...snapshot, projects: state.projects, rateLimits: state.rateLimits,
         fetchedAt: state.fetchedAt || snapshot.fetchedAt,
-        sync: { ...snapshot.sync, result: 'partial', requests: state.requests, refreshed: state.refreshed, checkpointAt: new Date().toISOString() } });
+        sync: { ...snapshot.sync, result: 'partial', requests: state.requests, refreshed: state.refreshed, checkpointAt: new Date().toISOString() } };
+      atomicWriteJson(snapshotPath, checkpointSnapshot);
+      primary?.saveHistory(state.history);
+      primary?.saveActivity(state.starActivity);
+      primary?.saveSnapshot(checkpointSnapshot);
       console.log(JSON.stringify({ stage: 'metadata-checkpoint', requests: state.requests, refreshed: state.refreshed }));
     } : null });
   activity = outcome.starActivity;
-  if (!options.dry) atomicWriteJson(activityPath, activity);
+  if (!options.dry) {
+    atomicWriteJson(activityPath, activity);
+    primary?.saveActivity(activity);
+  }
   // Probe official history for newly discovered candidates (fresh cohorts and
   // the surge channel) with whatever request budget remains, so a promising
   // repository can enter the boards in this run instead of the next one.
@@ -791,7 +924,10 @@ export async function runSync(options) {
     if (probed.status.attemptedAt !== activity.status?.attemptedAt) {
       activity = probed;
       probeRequests = probed.status.requests || 0;
-      if (!options.dry) atomicWriteJson(activityPath, activity);
+      if (!options.dry) {
+        atomicWriteJson(activityPath, activity);
+        primary?.saveActivity(activity);
+      }
       console.log(`Candidate history probes: ${probed.status.requests || 0} requests, ${probed.status.updated || 0} repositories updated.`);
     }
   }
@@ -810,10 +946,15 @@ export async function runSync(options) {
     const before = Object.keys(activity.repositories || {}).length;
     activity.repositories = Object.fromEntries(Object.entries(activity.repositories || {})
       .filter(([fullName]) => registeredNames.has(fullName)));
-    if (Object.keys(activity.repositories).length !== before) atomicWriteJson(activityPath, activity);
+    if (Object.keys(activity.repositories).length !== before) {
+      atomicWriteJson(activityPath, activity);
+      primary?.saveActivity(activity);
+    }
     // Publish snapshot last so it cannot advertise samples missing from history.
     atomicWriteJson(historyPath, outcome.history);
     atomicWriteJson(snapshotPath, outcome.snapshot);
+    primary?.saveHistory(outcome.history);
+    primary?.saveSnapshot(outcome.snapshot);
   }
   console.log(`${options.dry ? 'DRY RUN (no files written): ' : ''}${outcome.snapshot.sync.result}; ${outcome.snapshot.sync.refreshed} repositories collected, ${outcome.snapshot.sync.requests} requests; ${translation.translated} descriptions translated (${translation.pending} pending).`);
   for (const warning of outcome.snapshot.warnings) console.warn(`! ${warning}`);
@@ -821,7 +962,12 @@ export async function runSync(options) {
   // retryAfter 都要算，协调器据此决定后续阶段是否还要发请求。
   const retryAfter = [outcome.snapshot.sync.retryAfter, activity.status?.retryAfter]
     .filter(value => Number.isFinite(Date.parse(value))).sort().at(-1) || null;
-  if (!options.dry) await mirrorStoreIfEnabled();
+  // 主存储模式只做逐字节核对；清单在任何完成的非 dry 轮次后刷新，保证 artifact
+  // 里的清单始终描述本轮实际写出的 JSON。
+  if (!options.dry) {
+    await verifyStoreIfEnabled(primary);
+    await writeDataManifest();
+  }
   return { requests: activityRequests + outcome.snapshot.sync.requests + probeRequests, exitCode: outcome.exitCode, result: outcome.snapshot.sync.result,
     unavailable: outcome.snapshot.sync.unavailable, failures: outcome.snapshot.sync.failures, retryAfter };
 }

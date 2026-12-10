@@ -70,5 +70,6 @@ jobs:
             src/data/github-snapshot.json
             src/data/star-history.json
             src/data/star-activity.json
+            src/data/data-manifest.json
             src/data/precomputed.json
           retention-days: 30

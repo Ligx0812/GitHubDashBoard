@@ -2,12 +2,42 @@
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DATA_FILES } from '../src/data/pulse-store.mjs';
 import { validateStarWeeks } from '../src/data/star-activity.js';
+import { MANIFEST_FILE, readManifest, verifyManifest } from './manifest.mjs';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const name = value => typeof value === 'string' && /^[\w.-]+\/[\w.-]+$/.test(value);
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const timestamp = value => typeof value === 'string' && value.includes('T') && Number.isFinite(Date.parse(value));
+
+/**
+ * 清单存在时逐文件核对字节数与 sha256；清单缺失时保持旧行为（只做结构校验）。
+ * 清单必须覆盖三个交换数据集，篡改后的清单不能只声明部分文件。
+ */
+async function validateManifest(directory) {
+  let manifest;
+  try {
+    manifest = await readManifest({ dir: directory });
+  } catch (error) {
+    throw new Error(`${MANIFEST_FILE} 不可读：${error.message}`);
+  }
+  if (!manifest) return null;
+  let verification;
+  try {
+    verification = await verifyManifest({ dir: directory, manifest, required: DATA_FILES });
+  } catch (error) {
+    throw new Error(`${MANIFEST_FILE} 校验失败：${error.message}`);
+  }
+  if (!verification.ok) {
+    const failed = verification.files.filter(file => !file.equal).map(file =>
+      file.missingFromManifest ? `${file.name}（清单未列出）`
+        : file.actualBytes === null ? `${file.name}（缺失）`
+          : `${file.name}（实际 ${file.actualBytes} 字节 / sha256 ${file.actualSha256}，清单为 ${file.expectedBytes} 字节 / sha256 ${file.expectedSha256}）`).join('、');
+    throw new Error(`${MANIFEST_FILE} 与文件内容不一致：${failed}`);
+  }
+  return verification;
+}
 
 export async function validateDataArtifact(directory) {
   const read = async file => {
@@ -41,6 +71,7 @@ export async function validateDataArtifact(directory) {
     if (!name(fullName) || record?.source !== 'github-star-history' || !timestamp(record.fetchedAt)) throw new Error('官方历史缺少可追溯来源');
     validateStarWeeks(record.weeks);
   }
+  await validateManifest(directory);
   return { repositories: snapshot.projects.length, histories: Object.keys(activity.repositories).length };
 }
 

@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assembleSnapshot, growthWindowEnd } from '../src/data/github-data.js';
 import { emptyStarActivity, refreshStarActivity } from '../src/data/star-activity.js';
-import { acquireSyncLock, releaseSyncLock, atomicWriteJson, resolveToken } from './sync-github-data.mjs';
+import { acquireSyncLock, releaseSyncLock, atomicWriteJson, openPrimaryStore, resolveToken, writeDataManifest } from './sync-github-data.mjs';
 import { isExcludedRepository } from '../src/data/repository-exclusions.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -158,9 +158,22 @@ export async function fillHistoryFiles(options = {}) {
   let activity = emptyStarActivity();
   try { activity = JSON.parse(await readFile(join(ROOT, 'src/data/star-activity.json'), 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
-  return fillStarHistory(saved.projects, activity, { token: resolveToken(), ...options,
-    save: async cache => atomicWriteJson(join(ROOT, 'src/data/star-activity.json'), cache),
-  });
+  // 启用 SQLite 主存储时，补齐过程的每批官方历史也写进数据库，避免随后同一轮
+  // 采集从数据库读到旧的历史并覆盖掉刚补齐的 JSON 进度。
+  const primary = await openPrimaryStore({ root: ROOT });
+  try {
+    return await fillStarHistory(saved.projects, activity, { token: resolveToken(), ...options,
+      save: async cache => {
+        await atomicWriteJson(join(ROOT, 'src/data/star-activity.json'), cache);
+        primary?.saveActivity(cache);
+      },
+    });
+  } finally {
+    primary?.close();
+    // 补历史也会改写 star-activity.json；同步刷新数据清单，避免发布/恢复时
+    // 把刚补齐的有效进度判成清单不一致。
+    await writeDataManifest({ root: ROOT });
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

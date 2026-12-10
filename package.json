@@ -15,6 +15,7 @@
     "store": "node --disable-warning=ExperimentalWarning scripts/pulse-store.mjs",
     "store:mirror": "node --disable-warning=ExperimentalWarning scripts/pulse-store.mjs mirror",
     "store:verify": "node --disable-warning=ExperimentalWarning scripts/pulse-store.mjs verify",
+    "manifest": "node scripts/manifest.mjs",
     "precompute": "node scripts/precompute.mjs",
     "browser:check": "node scripts/browser-check.mjs",
     "status": "node scripts/status.mjs",

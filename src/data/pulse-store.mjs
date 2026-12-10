@@ -133,8 +133,38 @@ export async function openPulseStore({ root = DEFAULT_ROOT, dbPath, jsonDir, rea
     if (current < SCHEMA_VERSION) connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
+  function clearSnapshot() {
+    db.exec("DELETE FROM meta WHERE scope = 'snapshot'; DELETE FROM projects;");
+  }
+
+  function clearHistory() {
+    db.exec('DELETE FROM history_entries; DELETE FROM history_repos;');
+  }
+
+  function clearActivity() {
+    db.exec("DELETE FROM meta WHERE scope = 'activity'; DELETE FROM activity_repos;");
+  }
+
   function clearAll() {
-    db.exec('DELETE FROM meta; DELETE FROM projects; DELETE FROM history_entries; DELETE FROM history_repos; DELETE FROM activity_repos;');
+    clearSnapshot();
+    clearHistory();
+    clearActivity();
+  }
+
+  function datasetCounts() {
+    return {
+      projects: db.prepare('SELECT COUNT(*) AS count FROM projects').get().count,
+      historyRepositories: db.prepare('SELECT COUNT(*) AS count FROM history_repos').get().count,
+      historyEntries: db.prepare('SELECT COUNT(*) AS count FROM history_entries').get().count,
+      activityRepositories: db.prepare('SELECT COUNT(*) AS count FROM activity_repos').get().count,
+    };
+  }
+
+  /** 从未写入过任何行（而非数据集内容为空）的数据库需要从 JSON 冷启动。 */
+  function databaseIsEmpty() {
+    const row = db.prepare(`SELECT (SELECT COUNT(*) FROM meta) + (SELECT COUNT(*) FROM projects)
+      + (SELECT COUNT(*) FROM history_repos) + (SELECT COUNT(*) FROM activity_repos) AS count`).get();
+    return row.count === 0;
   }
 
   function insertSnapshot(snapshot) {
@@ -252,13 +282,56 @@ export async function openPulseStore({ root = DEFAULT_ROOT, dbPath, jsonDir, rea
         insertSnapshot(snapshot);
         insertHistory(history);
         insertActivity(activity);
-        return {
-          projects: db.prepare('SELECT COUNT(*) AS count FROM projects').get().count,
-          historyRepositories: db.prepare('SELECT COUNT(*) AS count FROM history_repos').get().count,
-          historyEntries: db.prepare('SELECT COUNT(*) AS count FROM history_entries').get().count,
-          activityRepositories: db.prepare('SELECT COUNT(*) AS count FROM activity_repos').get().count,
-        };
+        return datasetCounts();
       });
+    },
+
+    /** 用一个事务替换快照数据集；其他两个数据集的行保持不变。 */
+    saveSnapshot(snapshot) {
+      return store.transaction(() => {
+        clearSnapshot();
+        insertSnapshot(snapshot);
+        return datasetCounts();
+      });
+    },
+
+    /** 用一个事务替换星星历史数据集；快照与官方历史保持不变。 */
+    saveHistory(history) {
+      return store.transaction(() => {
+        clearHistory();
+        insertHistory(history);
+        return datasetCounts();
+      });
+    },
+
+    /** 用一个事务替换官方新增历史数据集；快照与本地历史保持不变。 */
+    saveActivity(activity) {
+      return store.transaction(() => {
+        clearActivity();
+        insertActivity(activity);
+        return datasetCounts();
+      });
+    },
+
+    /**
+     * 从数据库重建三个数据集（复用 renderJson 的逐字节格式）。
+     * 返回 null 表示数据库从未写入、内容不完整或行无法解析，调用方应回退到 JSON。
+     */
+    loadDatasets() {
+      if (databaseIsEmpty()) return null;
+      try {
+        const rendered = store.renderJson();
+        const snapshot = JSON.parse(rendered[SNAPSHOT_FILE]);
+        const history = JSON.parse(rendered[HISTORY_FILE]);
+        const activity = JSON.parse(rendered[ACTIVITY_FILE]);
+        if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || !Array.isArray(snapshot.projects)) return null;
+        if (!history || typeof history !== 'object' || Array.isArray(history)) return null;
+        if (!activity || typeof activity !== 'object' || Array.isArray(activity)
+          || !activity.repositories || typeof activity.repositories !== 'object' || Array.isArray(activity.repositories)) return null;
+        return { snapshot, history, activity };
+      } catch {
+        return null;
+      }
     },
 
     /** 从数据库重建三个 JSON 的文本内容（不写盘）。 */

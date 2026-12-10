@@ -81,11 +81,12 @@ flowchart LR
 | `src/data/github-data.js` | API 字段映射、数据标准化、分类、评分、聚合、搜索采样和翻译 | FR02、FR03、FR07 至 FR13 |
 | `src/data/history.js` | 精确 UTC 日期基线的净增与逐日趋势 | FR05、FR06 |
 | `src/data/star-activity.js` | 官方历史校验、统计窗口、缓存合并、分批刷新与限额回退 | FR05、FR06、FR15 |
-| `scripts/sync-github-data.mjs` | 历史优先采集、元数据更新、新项目发现、续跑和文件发布 | FR15 |
+| `scripts/sync-github-data.mjs` | 历史优先采集、元数据更新、新项目发现、续跑、文件发布、SQLite 主存储双写与数据清单刷新 | FR15 |
 | `scripts/serve.mjs` | 本地静态文件白名单服务与后台采集触发 | FR01、FR15、NFR03 |
 | `scripts/prune-run-logs.mjs` | 运行日志与覆盖日志备份的保留策略 | FR15 |
-| `src/data/pulse-store.mjs` | 三个 JSON 数据集与 SQLite 工作副本之间的导入、导出与逐字节校验 | FR15 |
+| `src/data/pulse-store.mjs` | 三个 JSON 数据集与 SQLite 主存储之间的导入、导出、逐字节校验，以及采集器使用的按数据集事务写入（`saveSnapshot`/`saveHistory`/`saveActivity`）与 `loadDatasets` | FR15 |
 | `scripts/pulse-store.mjs` | `import` / `export` / `verify` / `mirror` / `stats` 命令入口 | FR15 |
+| `scripts/manifest.mjs` | 数据清单（三个 JSON 的字节数与 sha256）的生成、写入与逐文件核对；`npm run manifest` 入口 | FR15 |
 | `src/data/precompute.mjs` | 复用浏览器装配函数的首屏预计算（榜单、指标、分类、业务观察） | FR01、FR05、FR09、FR17 |
 | `scripts/precompute.mjs` | `npm run precompute` 命令入口 | FR15 |
 | `scripts/browser-check.mjs` | 零依赖真实浏览器验收（首屏、精简目录、回退） | FR01、FR05 |
@@ -151,14 +152,32 @@ status:
 
 校验要求包括非空周数组、合法周时间戳、每周恰有七个非负整数、日计数之和等于周总量、周时间戳不重复且不重叠。缓存合并优先保留较新成功记录。原始周数据用于重新计算当前窗口，不只保存汇总结果。
 
-### SQLite 工作副本（可选）
+### SQLite 主存储（可选）
 
-`src/data/pulse-store.mjs` 把上述三个 JSON 数据集导入一个 SQLite 文件 `src/data/pulse.db`（Node 22.13+ 内置 `node:sqlite`），用于事务化写入、关系查询和后续预计算；它不是新的对外数据格式：
+`src/data/pulse-store.mjs` 把上述三个 JSON 数据集映射到 SQLite 文件 `src/data/pulse.db`（Node 22.13+ 内置 `node:sqlite`）。启用 `GITHUB_PULSE_STORE=sqlite` 时它是采集器的主工作存储；JSON 仍是浏览器、静态服务与 Actions artifact 的唯一交换格式：
 
 - 导入、导出都保留原始的对象键顺序与数组顺序，重建结果与 JSON **逐字节相同**（缩进、换行、数字与转义全部一致），由 `verify` 命令和测试保证。
-- 数据库是本地镜像并已 gitignore，随时可删除；删除后由 JSON 重建，或反过来用 `export` 从数据库还原 JSON。
-- 浏览器、静态服务和 Actions artifact 继续只读三个 JSON；`import`/`export` 不改变发布顺序，也不改变“未知不补零”的数据语义。
-- 采集器只在 `GITHUB_PULSE_STORE=sqlite` 时于每轮结束执行 `mirror`（导入 + 逐字节校验），失败只告警并把退出码置 1，不阻塞本轮已保存的 JSON 结果。
+- 采集器每轮只打开一次连接：数据库非空时用 `loadDatasets()` 直接载入快照、本地历史与官方历史；空库（或内容不完整、不可解析）时读 JSON 并用 `saveSnapshot`/`saveHistory`/`saveActivity` 冷启动导入一次。
+- 每个原有写盘点双写：先原子替换 JSON，再按数据集在一个事务里“删除该数据集的行 + 重新插入”，其他两个数据集保持不变；任一写入失败只告警一次并在本轮剩余时间退回 JSON 模式，不阻塞采集、不推进失败样本。
+- 轮次结束只逐字节核对数据库与 JSON，不再用 JSON 重新导入数据库，避免旧 JSON 覆盖更新的数据库数据。打开失败同样降级为纯 JSON 模式。
+- 本地历史补齐（`sync:fill` 与八轮协调器）在启用时也写官方历史数据集，避免同一轮随后的元数据采集从数据库读回旧历史并覆盖刚补齐的 JSON。
+- 数据库是本地副本并已 gitignore，随时可删除；删除后由 JSON 重建，或反过来用 `export` 从数据库还原 JSON。`npm run store import|export|verify|stats` 保留手动回填、还原与校验入口。
+
+### 数据清单
+
+`src/data/data-manifest.json` 是三个 JSON 数据集的字节级清单（已 gitignore）：
+
+```json
+{ "schemaVersion": 1, "generatedAt": "…", "files": [
+  { "name": "github-snapshot.json", "bytes": 123, "sha256": "…" },
+  { "name": "star-history.json", "bytes": 456, "sha256": "…" },
+  { "name": "star-activity.json", "bytes": 789, "sha256": "…" }
+] }
+```
+
+- 固定按快照 → 本地历史 → 官方历史的顺序输出，摘要用 `node:crypto` 的 sha256，避免依赖外部工具。
+- 采集器在每轮完成的非 dry 运行结束时自动刷新清单（best effort），保证 artifact 中的清单描述的就是本轮实际写出的文件；`npm run manifest` 只打印，`--write` 写入，`--include-derived` 可把已存在的 `precomputed.json`/`directory.json` 一并纳入（采集器不使用，因为 CI 在采集之后才重建预计算）。
+- `scripts/validate-data-artifact.mjs` 在清单存在时逐文件核对大小与 sha256，并强制清单覆盖三个数据集；不一致时输出文件名与期望/实际摘要并失败。清单缺失时保持旧 artifact 的结构校验行为。
 
 ### 首屏预计算（准备中）
 
@@ -309,7 +328,7 @@ Windows 双击 `start-dashboard.cmd` 调用 PowerShell 启动脚本，复用已�
 
 部署页面、样式、脚本以及元数据、本地历史、官方历史 JSON，并保留模块相对路径。服务器应仅发布这些公共资源，不能把 `.git`、凭据、脚本或本地日志一并暴露。
 
-GitHub Actions 定时或手动运行采集，使用 `contents: read` 与 `actions: read` 权限。每轮将上一轮滚动 artifact `github-data-latest` 中的三个根目录 JSON 解压到 `src/data`，由 `validate-data-artifact.mjs` 校验。采集步骤成功或失败后，均校验文件完整性再发布（保留 30 天）；采集失败仍使任务失败，但不丢弃已保存的有效进度。损坏、缺失的产物不发布。数据不再提交进仓库。采集器 partial 可退出成功，工作流成功并不表示全量覆盖。
+GitHub Actions 定时或手动运行采集，使用 `contents: read` 与 `actions: read` 权限。每轮将上一轮滚动 artifact `github-data-latest` 中的三个根目录 JSON 与 `data-manifest.json` 解压到 `src/data`，由 `validate-data-artifact.mjs` 校验结构并按清单核对字节数与 sha256。采集步骤成功或失败后，均校验文件完整性再发布（保留 30 天）；采集失败仍使任务失败，但不丢弃已保存的有效进度。损坏、缺失的产物不发布；清单只声明部分文件或与文件不一致同样失败，没有清单的旧 artifact 仍按原规则校验。数据不再提交进仓库。采集器 partial 可退出成功，工作流成功并不表示全量覆盖。
 
 数据文件不进仓库，因此没有"部署流程读取最新数据提交"的耦合；当前工作流不含网站部署步骤。工作流配置本身不证明远端已启用或运行成功。
 
@@ -330,12 +349,14 @@ Token 仅附加到 GitHub 请求头，浏览器保存在 `sessionStorage`，不�
 | `tests/boards.test.mjs` | 新榜创建资格、三日汇总、日界、飙升榜与加速度、三年窗口 Top30、跨年、分层活跃发现及预算续跑 |
 | `tests/data.test.mjs` | 数据标准化、精确基线、筛选、分类、评分、搜索采样与翻译 |
 | `tests/star-activity.test.mjs` | 官方周数据校验、完整日窗口、缺周、跨日、缓存和限额 |
-| `tests/sync.test.mjs` | 同日与跨日采样、队列优先级、描述翻译持久化、续跑、限额、失败、公开性、重命名、超龄裁剪与原子写入 |
+| `tests/sync.test.mjs` | 同日与跨日采样、队列优先级、描述翻译持久化、续跑、限额、失败、公开性、重命名、超龄裁剪、原子写入与 SQLite 主存储降级/清单刷新 |
 | `tests/ui.test.mjs` | 模拟 DOM 下的实际应用渲染、模式切换、榜单条数、错误保留与外部文本转义 |
 | `tests/repository-state.test.mjs` | 稳定 ID 去重、同名不同身份隔离、译文保留、改名与两类历史迁移 |
-| `tests/artifact.test.mjs` | 实际 ZIP 恢复路径、失败批次发布条件、产物完整性校验 |
+| `tests/artifact.test.mjs` | 实际 ZIP 恢复路径、失败批次发布条件、产物完整性校验与清单校验（篡改、缺项、旧 artifact 无清单） |
 | `tests/fill-history.test.mjs` | 新统计日补齐、已覆盖跳过、单次尝试、冷却、共享预算、截止时间与八轮阶段协调 |
-| `tests/pulse-store.test.mjs` | JSON 与 SQLite 的导入/导出逐字节一致、键顺序、事务回滚、残留清理与 CLI 退出码（Node 22.13+，旧版本自动跳过） |
+| `tests/pulse-store.test.mjs` | JSON 与 SQLite 的导入/导出逐字节一致、键顺序、事务回滚、残留清理、按数据集保存互不覆盖、`loadDatasets` 回退与 CLI 退出码（Node 22.13+，旧版本自动跳过） |
+| `tests/manifest.test.mjs` | 清单字节数/sha256、确定性顺序、写读往返、篡改/缺失/缺项检测、派生文件可选纳入与 CLI |
+| `tests/db-primary.test.mjs` | 真实入口 + 假 fetch：空库冷启动、数据库非空时优先读取、双写后 JSON/数据库/清单一致、artifact 校验通过（Node 22.13+） |
 | `tests/serve-http.test.mjs` | 白名单服务 200/304、ETag/Last-Modified、gzip、405 与隐藏路径 |
 | `tests/precompute.test.mjs` | 预计算与浏览器装配结果一致、字段白名单、业务计数、CLI 与数据库数据源 |
 
