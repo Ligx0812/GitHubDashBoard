@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assembleSnapshot, growthWindowEnd, CATEGORY_VERSION } from '../src/data/github-data.js';
 import { selectBusinessProjects, BUSINESS_VERTICALS } from '../src/data/business-verticals.js';
-import { PROJECT_FIELDS, loadDatasets, precomputeDashboard, writePrecomputed } from '../src/data/precompute.mjs';
+import { PROJECT_FIELDS, isPrecomputedFresh, loadDatasets, precomputeDashboard, writePrecomputed } from '../src/data/precompute.mjs';
 import { openPulseStore } from '../src/data/pulse-store.mjs';
 
 const require = createRequire(import.meta.url);
@@ -158,4 +158,15 @@ test('数据库数据源与 JSON 数据源产出一致', { skip: skipSqlite }, a
   assert.ok(result.bytes > 0);
   const auto = await loadDatasets({ root, source: 'auto' });
   assert.equal(auto.source, 'sqlite');
+});
+
+test('预计算新鲜度：过期生成时间或过旧统计日界不可用于首屏', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z');
+  const fresh = { generatedAt: new Date(now - 60_000).toISOString(), windowEnd: new Date(now - 3_600_000).toISOString() };
+  assert.equal(isPrecomputedFresh(fresh, { now }), true);
+  assert.equal(isPrecomputedFresh({ ...fresh, generatedAt: new Date(now - 7 * 3_600_000).toISOString() }, { now }), false);
+  assert.equal(isPrecomputedFresh({ ...fresh, windowEnd: new Date(now - 3 * 86_400_000).toISOString() }, { now }), false);
+  assert.equal(isPrecomputedFresh({ ...fresh, windowEnd: null }, { now }), true);
+  assert.equal(isPrecomputedFresh({ generatedAt: 'not-a-date' }, { now }), false);
+  assert.equal(isPrecomputedFresh(null, { now }), false);
 });

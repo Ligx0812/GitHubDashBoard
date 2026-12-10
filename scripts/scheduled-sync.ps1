@@ -57,7 +57,11 @@ New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 $pruneScript = Join-Path $PSScriptRoot 'prune-run-logs.mjs'
 if (Test-Path -LiteralPath $pruneScript) {
     try {
-        & $nodePath $pruneScript --dir $logDirectory --keep-runs 200 --max-age-days 14 | Out-Null
+        $keepRuns = if ($null -ne $config.PruneKeepRuns) { [int]$config.PruneKeepRuns } else { 200 }
+        $maxAgeDays = if ($null -ne $config.PruneMaxAgeDays) { [int]$config.PruneMaxAgeDays } else { 14 }
+        $backupMaxMb = if ($null -ne $config.CoverageBackupMaxMb) { [int]$config.CoverageBackupMaxMb } else { 64 }
+        $pruneSummary = & $nodePath $pruneScript --dir $logDirectory --keep-runs $keepRuns --max-age-days $maxAgeDays --coverage-backup-max-mb $backupMaxMb
+        if ($pruneSummary) { Add-Content -LiteralPath (Join-Path $logDirectory 'prune-log.jsonl') -Value $pruneSummary -Encoding UTF8 }
     } catch {
         Add-Content -LiteralPath (Join-Path $logDirectory 'prune-error.log') -Value ('{0} prune failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message) -Encoding UTF8
     }
@@ -86,6 +90,15 @@ try {
     if ($null -eq $child.ExitCode) { throw '无法读取采集器退出状态' }
     $exitCode = $child.ExitCode
     Update-TaskRegistration -Directory $logDirectory
+    # 采集结束后重建首屏预计算；失败只记日志，不影响采集结果。
+    $precomputeScript = Join-Path $PSScriptRoot 'precompute.mjs'
+    if (Test-Path -LiteralPath $precomputeScript) {
+        try {
+            & $nodePath $precomputeScript --source auto | Out-Null
+        } catch {
+            Add-Content -LiteralPath (Join-Path $logDirectory 'precompute-error.log') -Value ('{0} precompute failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message) -Encoding UTF8
+        }
+    }
     exit $exitCode
 } finally {
     if (-not $child.HasExited) { Stop-Process -Id $child.Id }
