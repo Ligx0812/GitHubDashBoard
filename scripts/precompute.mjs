@@ -1,19 +1,21 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writePrecomputed } from '../src/data/precompute.mjs';
+import { DIRECTORY_CHUNK_SIZE, writePrecomputed } from '../src/data/precompute.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 function usage() {
   return `用法: node scripts/precompute.mjs [选项]
 
-把采集数据装配成首屏预计算文件 src/data/precomputed.json（榜单、指标、分类、业务观察）。
+把采集数据装配成首屏预计算文件 src/data/precomputed.json（榜单、指标、分类、业务观察）、
+目录 src/data/directory.json（可用工程 + 派生字段），以及静态精简模式用的按块目录
+src/data/directory/index.json 与 chunk-000.json、chunk-001.json…（每块 ${DIRECTORY_CHUNK_SIZE} 个工程）。
 
 选项:
   --root <目录>      仓库根目录（默认脚本所在仓库）
   --source <来源>    auto（默认，有 SQLite 工作副本时用它）、db、json
   --out <文件>       输出文件（默认 <root>/src/data/precomputed.json）
-  --dry-run          只计算与报告，不写文件
+  --dry-run          只计算与报告，不写文件（也不清理旧块）
   --json             以 JSON 输出（默认）`;
 }
 

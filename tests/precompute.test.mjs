@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assembleSnapshot, growthWindowEnd, CATEGORY_VERSION } from '../src/data/github-data.js';
 import { selectBusinessProjects, BUSINESS_VERTICALS } from '../src/data/business-verticals.js';
-import { PROJECT_FIELDS, isPrecomputedFresh, loadDatasets, precomputeDashboard, writePrecomputed } from '../src/data/precompute.mjs';
+import { DIRECTORY_CHUNK_SIZE, PROJECT_FIELDS, buildDirectoryChunks, isPrecomputedFresh, loadDatasets, orderDirectoryProjects, precomputeDashboard, writePrecomputed } from '../src/data/precompute.mjs';
 import { openPulseStore } from '../src/data/pulse-store.mjs';
 
 const require = createRequire(import.meta.url);
@@ -120,7 +120,7 @@ test('业务观察计数与选择函数一致', () => {
   assert.ok(ecommerce.projects.some(p => p.fullName === 'test/shop-new'), '样例中的电商工程应被识别');
 });
 
-test('CLI 用 JSON 数据源写出预计算文件，dry-run 不落盘', t => {
+test('CLI 用 JSON 数据源写出预计算与按块目录，dry-run 不落盘', t => {
   const root = tempRoot(t);
   const datasets = fixture();
   writeFixture(join(root, 'src/data'), datasets);
@@ -130,16 +130,98 @@ test('CLI 用 JSON 数据源写出预计算文件，dry-run 不落盘', t => {
   const summary = JSON.parse(written.stdout);
   assert.equal(summary.stage, 'precompute');
   assert.equal(summary.source, 'json');
+  assert.equal(summary.directoryChunks, 1);
+  assert.ok(summary.directoryIndexBytes > 0);
+  assert.ok(summary.directoryChunkBytes > 0);
   const output = join(root, 'src/data/precomputed.json');
   assert.ok(existsSync(output));
   const data = JSON.parse(readFileSync(output, 'utf8'));
   assert.equal(data.schemaVersion, 1);
+  const directoryDirectory = join(root, 'src/data/directory');
+  assert.ok(existsSync(join(directoryDirectory, 'index.json')));
+  const index = JSON.parse(readFileSync(join(directoryDirectory, 'index.json'), 'utf8'));
+  assert.equal(index.schemaVersion, 1);
+  assert.equal(index.total, 15);
+  assert.equal(index.chunkSize, DIRECTORY_CHUNK_SIZE);
+  assert.deepEqual(readdirSync(directoryDirectory).filter((name) => name.startsWith('chunk-')).sort(), index.chunks.map((chunk) => chunk.path));
+  // dry-run 不写任何文件：先清掉上一轮产物，再确认预计算、目录与块目录都没有重建。
   rmSync(output);
+  rmSync(join(root, 'src/data/directory.json'));
+  rmSync(directoryDirectory, { recursive: true, force: true });
   const dry = run('--root', root, '--source', 'json', '--dry-run');
   assert.equal(dry.status, 0, dry.stderr);
   assert.equal(JSON.parse(dry.stdout).dryRun, true);
+  assert.equal(JSON.parse(dry.stdout).directoryChunks, 1);
   assert.equal(existsSync(output), false);
+  assert.equal(existsSync(join(root, 'src/data/directory.json')), false);
+  assert.equal(existsSync(directoryDirectory), false);
   assert.equal(run('--root', root, '--source', 'nope').status, 1);
+});
+
+test('按块目录：块内容拼接与页面 directoryProjects 的排序完全一致', () => {
+  const projects = [
+    { fullName: 'z/other-window', stars: 900, weekAdded: 5, activityWindowEnd: iso(END - DAY) },
+    { fullName: 'b/high-growth', stars: 10, weekAdded: 40, activityWindowEnd: END },
+    { fullName: 'a/same-growth', stars: 10, weekAdded: 40, activityWindowEnd: END },
+    { fullName: 'c/low-growth', stars: 99999, weekAdded: 3, activityWindowEnd: END },
+    { fullName: 'd/no-growth', stars: 500 },
+  ];
+  const built = buildDirectoryChunks(projects, { windowEnd: END, generatedAt: iso(NOW), chunkSize: 2 });
+  // 与 app.js 的 directoryProjects 相同：共同截止日周新增 > 总 Stars > fullName。
+  const expected = ['a/same-growth', 'b/high-growth', 'c/low-growth', 'z/other-window', 'd/no-growth'];
+  assert.deepEqual(orderDirectoryProjects(projects, END).map(project => project.fullName), expected);
+  assert.deepEqual(built.chunks.flatMap(chunk => chunk.projects.map(project => project.fullName)), expected);
+  assert.equal(built.index.total, 5);
+  assert.equal(built.index.chunkSize, 2);
+  assert.deepEqual(built.index.chunks.map(chunk => chunk.path), ['chunk-000.json', 'chunk-001.json', 'chunk-002.json']);
+  assert.deepEqual(built.index.chunks.map(chunk => chunk.count), [2, 2, 1]);
+  assert.equal(built.index.chunks[0].first, 'a/same-growth');
+  assert.equal(built.index.chunks[0].last, 'b/high-growth');
+  assert.equal(built.index.chunks[2].first, 'd/no-growth');
+  assert.equal(built.index.chunks[2].last, 'd/no-growth');
+  assert.equal(built.index.windowEnd, END);
+});
+
+test('writePrecomputed 写出索引与块，块拼接等于目录页顺序，dry-run 不创建块目录', async t => {
+  const root = tempRoot(t);
+  writeFixture(join(root, 'src/data'), fixture());
+  const result = await writePrecomputed({ root, source: 'json', now: NOW });
+  assert.equal(result.directoryChunks, 1);
+  assert.ok(result.directoryIndexBytes > 0);
+  assert.ok(result.directoryChunkBytes > 0);
+  const index = JSON.parse(readFileSync(result.directoryIndexPath, 'utf8'));
+  const directory = JSON.parse(readFileSync(result.directoryPath, 'utf8'));
+  assert.equal(index.total, directory.projects.length);
+  assert.equal(index.windowEnd, result.windowEnd);
+  assert.deepEqual(index.projectFields, [...PROJECT_FIELDS]);
+  assert.deepEqual(index.chunks.map(chunk => chunk.path), [result.directoryChunkPaths[0].split(/[\\/]/).pop()]);
+  const loaded = index.chunks.flatMap(chunk => JSON.parse(readFileSync(join(dirname(result.directoryIndexPath), chunk.path), 'utf8')).map(project => project.fullName));
+  const growth = project => result.windowEnd && project.activityWindowEnd === result.windowEnd && Number.isFinite(project.weekAdded) ? project.weekAdded : -1;
+  const stars = project => Number.isFinite(project.stars) ? project.stars : -1;
+  const pageOrder = directory.projects.slice()
+    .sort((a, b) => growth(b) - growth(a) || stars(b) - stars(a) || a.fullName.localeCompare(b.fullName))
+    .map(project => project.fullName);
+  assert.deepEqual(loaded, pageOrder);
+  assert.equal(index.chunks.reduce((total, chunk) => total + chunk.count, 0), index.total);
+  // dry-run：清掉块目录后只计算与报告，不重建任何块文件。
+  rmSync(dirname(result.directoryIndexPath), { recursive: true, force: true });
+  const dry = await writePrecomputed({ root, source: 'json', now: NOW, dryRun: true });
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.directoryChunks, 1);
+  assert.equal(existsSync(dry.directoryIndexPath), false);
+  assert.equal(existsSync(dirname(dry.directoryIndexPath)), false);
+});
+
+test('重新预计算会清理索引不再引用的旧块', async t => {
+  const root = tempRoot(t);
+  writeFixture(join(root, 'src/data'), fixture());
+  const many = await writePrecomputed({ root, source: 'json', now: NOW, chunkSize: 4 });
+  assert.equal(many.directoryChunks, 4);
+  const directoryDirectory = dirname(many.directoryIndexPath);
+  assert.equal(readdirSync(directoryDirectory).filter((name) => /^chunk-\d+\.json$/.test(name)).length, 4);
+  const fewer = await writePrecomputed({ root, source: 'json', now: NOW, chunkSize: 10 });
+  assert.equal(fewer.directoryChunks, 2);
+  assert.deepEqual(readdirSync(directoryDirectory).filter((name) => /^chunk-\d+\.json$/.test(name)).sort(), ['chunk-000.json', 'chunk-001.json']);
 });
 
 test('数据库数据源与 JSON 数据源产出一致', { skip: skipSqlite }, async t => {

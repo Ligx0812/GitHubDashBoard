@@ -1,11 +1,11 @@
 // CI 专用 fixture 生成器（零依赖）：在干净检出上写出确定性的三个数据集，
-// 再调用真实的预计算实现生成 precomputed.json 与 directory.json，供 npm run browser:check 使用。
+// 再调用真实的预计算实现生成 precomputed.json、directory.json 与目录索引/块，供 npm run browser:check 使用。
 //
 // 数据日期全部相对同一个 now 计算，因此同一 now 的重复运行逐字节一致；
 // 生成的官方历史覆盖最近五个统计周，weekAdded / threeDayAdded 等指标与榜单均为已知值。
 // 安全约束：真实数据集（约 45 MB）不会被覆盖——快照超过 1 MB 时必须显式传 --force。
 // 用法: node scripts/ci-fixtures.mjs [--root <目录>] [--force] [--json]
-import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writePrecomputed } from '../src/data/precompute.mjs';
@@ -163,6 +163,12 @@ export async function writeCiFixtures({ root = ROOT, now = Date.now(), force = f
   const precomputed = await writePrecomputed({ root: rootPath, source: 'json', now: nowMs });
   bytes['precomputed.json'] = precomputed.bytes;
   bytes['directory.json'] = precomputed.directoryBytes;
+  // 静态分块精简模式的索引与块（fixture 只有 8 个工程，因此固定一块），一并列入摘要便于测试核对。
+  const directoryDirectory = join(dataDir, 'directory');
+  const staticNames = readdirSync(directoryDirectory)
+    .filter((name) => name === 'index.json' || /^chunk-\d{3,}\.json$/.test(name))
+    .sort((left, right) => (left === 'index.json' ? -1 : right === 'index.json' ? 1 : left.localeCompare(right)));
+  for (const name of staticNames) bytes[`directory/${name}`] = statSync(join(directoryDirectory, name)).size;
   const files = Object.keys(bytes);
   return {
     ok: true,
@@ -170,6 +176,7 @@ export async function writeCiFixtures({ root = ROOT, now = Date.now(), force = f
     now: iso(nowMs),
     fixtureProjects: datasets.snapshot.projects.length,
     projects: precomputed.projects,
+    directoryChunks: precomputed.directoryChunks,
     files,
     paths: files.map((name) => join(dataDir, name)),
     bytes,
@@ -184,7 +191,8 @@ export async function writeCiFixtures({ root = ROOT, now = Date.now(), force = f
 function usage() {
   return `用法: node scripts/ci-fixtures.mjs [选项]
 
-CI 专用：在干净检出上写出确定性的 fixture 数据集，并生成 precomputed.json / directory.json。
+CI 专用：在干净检出上写出确定性的 fixture 数据集，并生成 precomputed.json / directory.json /
+directory/index.json 与 chunk-xxx.json。
 
 选项:
   --root <目录>    仓库根目录（默认脚本所在仓库）

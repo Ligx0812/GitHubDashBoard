@@ -562,7 +562,157 @@ test('接口不可用时回退目录文件精简模式', async () => {
   const { get, requests, state, context } = harness;
   assert.equal(state.loadSaved, 0, '目录文件可用时不应进入全量模式');
   assert.equal(context.window.githubPulse.getMode(), 'lite');
+  assert.ok(requests.some(url => url.includes('directory/index.json')), '目录索引缺失时先尝试静态分块模式');
   assert.ok(requests.some(url => url.includes('directory.json')));
   assert.equal(rowCount(get('#repositoryTable').innerHTML), 1);
   assert.ok(get('#repositoryTable').innerHTML.includes('file/lite'));
+});
+
+// 静态分块精简模式：预计算 + 目录索引 + 按需块；接口不可用、也不下载 directory.json。
+function staticLiteHarness({ precomputed, index, chunks }) {
+  const elements = new Map();
+  const get = (selector) => { if (!elements.has(selector)) elements.set(selector, element()); return elements.get(selector); };
+  const document = { body: element(), hidden: false, querySelector: get, querySelectorAll: () => [], addEventListener() {} };
+  const storage = { getItem: () => null, setItem() {}, removeItem() {} };
+  const requests = [];
+  const chunkRequests = [];
+  const idleCallbacks = [];
+  const state = { loadSaved: 0 };
+  const fetchStub = async (url) => {
+    const target = String(url);
+    requests.push(target);
+    const { pathname } = new URL(target, 'http://localhost');
+    if (pathname.endsWith('/precomputed.json')) return { ok: true, json: async () => structuredClone(precomputed) };
+    if (pathname.endsWith('/api/directory') || pathname.endsWith('/api/boards')) return { ok: false, status: 404 };
+    if (pathname.endsWith('/src/data/directory/index.json')) return { ok: true, json: async () => structuredClone(index) };
+    const chunkName = pathname.split('/').pop();
+    if (/^chunk-\d{3,}\.json$/.test(chunkName)) {
+      chunkRequests.push(chunkName);
+      return chunks[chunkName] ? { ok: true, json: async () => structuredClone(chunks[chunkName]) } : { ok: false, status: 404 };
+    }
+    // 故意让 directory.json 可用：静态分块模式一旦请求它，断言就会失败。
+    if (pathname.endsWith('/directory.json')) {
+      return { ok: true, json: async () => ({ schemaVersion: 1, generatedAt: precomputed.generatedAt, windowEnd: index.windowEnd, projects: [] }) };
+    }
+    return { ok: false, status: 404 };
+  };
+  const window = { requestIdleCallback: (callback) => { idleCallbacks.push(callback); return idleCallbacks.length; }, cancelIdleCallback: () => {} };
+  const context = vm.createContext({ ...data, ...business, document, window, sessionStorage: storage, localStorage: storage,
+    fetch: fetchStub, loadDashboardData: async () => { state.loadSaved += 1; throw new Error('不应进入全量模式'); },
+    fetchGitHubProjects: async () => { throw new Error('offline'); }, refreshStarActivity: async (_projects, cache) => cache,
+    AbortController, setTimeout: (fn, ms) => setTimeout(fn, ms)?.unref?.() ?? 1, clearTimeout, setInterval: () => 1 });
+  return { get, requests, chunkRequests, idleCallbacks, state, context, ready: vm.runInContext(`(async () => { ${source}\n })()`, context, { filename: 'app.js' }) };
+}
+
+test('静态分块精简模式按需加载目录块，搜索补齐全部分块且不下载整份目录', async () => {
+  const nowIso = new Date().toISOString();
+  const windowEnd = new Date(Date.now() - 3600000).toISOString();
+  // 40 个工程 / 每块 10 个：第 1 页跨块 0–1，第 2 页跨块 1–2，第 3 页跨块 3（与生产环境块大于页面时同理）。
+  const directoryProjects = Array.from({ length: 40 }, (_, index) => ({
+    fullName: `dir/${index}`, name: `dir-${index}`, description: `Project ${index}`, language: 'JavaScript',
+    category: index >= 38 ? 'ai' : 'web', availability: 'available', stars: 100 + index,
+    weekAdded: 1000 - index, activityWindowEnd: windowEnd, fetchedAt: nowIso,
+  }));
+  const CHUNK_SIZE = 10;
+  const metadata = (chunkIndex) => {
+    const items = directoryProjects.slice(chunkIndex * CHUNK_SIZE, (chunkIndex + 1) * CHUNK_SIZE);
+    return { path: `chunk-${String(chunkIndex).padStart(3, '0')}.json`, count: items.length, first: items[0].fullName, last: items.at(-1).fullName };
+  };
+  const index = {
+    schemaVersion: 1, generatedAt: nowIso, windowEnd, total: directoryProjects.length, chunkSize: CHUNK_SIZE, projectFields: [],
+    chunks: [metadata(0), metadata(1), metadata(2), metadata(3)],
+  };
+  const chunks = {};
+  // 直接按块边界切片，块内顺序就是全局顺序。
+  for (const [position, chunk] of index.chunks.entries()) {
+    chunks[chunk.path] = directoryProjects.slice(position * CHUNK_SIZE, position * CHUNK_SIZE + chunk.count);
+  }
+  const precomputed = {
+    schemaVersion: 1, generatedAt: nowIso, windowEnd, fetchedAt: nowIso, source: 'cached',
+    metrics: { tracked: 40, pushes: 40, newToday: 2, weekKnown: 40, weeklyStars: 500, lastUpdated: nowIso },
+    stats: { projects: 40 }, categories: [{ id: 'web', label: 'Web', count: 38 }, { id: 'ai', label: 'AI', count: 2 }],
+    boards: {
+      surge: [{ days: 7, field: 'weekAdded', limit: 30, windowEnd, coverage: { eligible: 1, candidates: 1, pending: 0, accelerating: 0 },
+        projects: [{ fullName: 'pre/a', name: 'a', stars: 5, availability: 'available', weekAdded: 3, activityWindowEnd: windowEnd }] }],
+      newGrowth: [], yearly: [], opportunity: [],
+    },
+    business: [{ id: 'ecommerce', label: '电商与零售', windowLabel: '2023-12-10', maintenanceLabel: '2024-12-10', count: 2,
+      projects: [{ fullName: 'biz/1', name: 'b1', stars: 2, availability: 'available', weekAdded: 1, activityWindowEnd: windowEnd },
+        { fullName: 'biz/2', name: 'b2', stars: 1, availability: 'available', weekAdded: 1, activityWindowEnd: windowEnd }] }],
+  };
+  const harness = staticLiteHarness({ precomputed, index, chunks });
+  await harness.ready; await nextTurn();
+  const { get, requests, chunkRequests, state, context, idleCallbacks } = harness;
+  assert.equal(state.loadSaved, 0, '静态分块模式不得调用 loadDashboardData');
+  assert.equal(context.window.githubPulse.getMode(), 'static-lite');
+  assert.ok(!requests.some(url => /\/directory\.json$/.test(url)), '静态分块模式不得下载 directory.json');
+  assert.ok(!requests.some(url => url.includes('github-snapshot.json')), '不得请求全量快照');
+  // 首屏只取第 1 页需要的块：全局第 0–14 行横跨块 0 与 1。
+  assert.deepEqual(chunkRequests, ['chunk-000.json', 'chunk-001.json'], '首屏按页取块，不整份下载');
+  assert.equal(rowCount(get('#repositoryTable').innerHTML), 15);
+  assert.ok(get('#repositoryTable').innerHTML.includes('dir/0'));
+  assert.ok(!get('#repositoryTable').innerHTML.includes('dir/15<'));
+  assert.equal(get('#pageStatus').textContent, '第 1 / 3 页');
+  assert.equal(get('#browseCount').textContent, '1–15 / 40 个');
+  assert.match(get('#dataStatus').textContent, /精简目录按块加载/);
+  assert.ok(get('#surgeBoardTable').innerHTML.includes('pre/a'), '榜单仍来自全局预计算');
+  assert.ok(get('#businessTable').innerHTML.includes('biz/1'), '业务面板仍来自全局预计算');
+  assert.equal(get('#trackedCount').textContent, '40');
+  assert.equal(idleCallbacks.length, 1, '首屏后安排后台补齐剩余块');
+
+  // 翻页只请求目标页跨越的块（第 2 页横跨块 1–2，只需补 chunk-002）。
+  await get('#loadMore').emit('click');
+  assert.ok(chunkRequests.includes('chunk-002.json'));
+  assert.equal(get('#pageStatus').textContent, '第 2 / 3 页');
+  assert.equal(rowCount(get('#repositoryTable').innerHTML), 15);
+  assert.ok(get('#repositoryTable').innerHTML.includes('dir/15'));
+  assert.ok(get('#repositoryTable').innerHTML.includes('dir/29'));
+  assert.ok(!get('#repositoryTable').innerHTML.includes('dir/14<'));
+
+  // 第 3 页需要 chunk-003（已加载块 0–2 之外的最后一块）。
+  await get('#loadMore').emit('click');
+  assert.ok(chunkRequests.includes('chunk-003.json'));
+  assert.equal(get('#pageStatus').textContent, '第 3 / 3 页');
+  assert.equal(rowCount(get('#repositoryTable').innerHTML), 10);
+
+  // 搜索补齐剩余块后，在客户端按原有规则筛选（只影响目录，榜单保持全局预计算）。
+  get('#searchInput').value = 'dir/1';
+  await get('#searchInput').emit('input');
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(rowCount(get('#repositoryTable').innerHTML), 11, 'dir/1 与 dir/10–dir/19 共 11 个');
+  assert.ok(get('#repositoryTable').innerHTML.includes('dir/1<'));
+  assert.ok(get('#repositoryTable').innerHTML.includes('dir/19'));
+  assert.ok(!get('#repositoryTable').innerHTML.includes('dir/2<'));
+  assert.equal(get('#pageStatus').textContent, '第 1 / 1 页');
+  assert.equal(get('#browseCount').textContent, '1–11 / 11 个');
+
+  // 领域筛选同样在已加载的全部分块上过滤，且只影响目录。
+  get('#searchInput').value = '';
+  await get('#categoryTabs').emit('click', { target: { closest: () => ({ dataset: { category: 'ai' } }) } });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(rowCount(get('#repositoryTable').innerHTML), 2);
+  assert.ok(get('#repositoryTable').innerHTML.includes('dir/38'));
+  assert.ok(get('#repositoryTable').innerHTML.includes('dir/39'));
+  assert.ok(get('#surgeBoardTable').innerHTML.includes('pre/a'), '领域筛选不影响全局预计算榜单');
+  assert.ok(!requests.some(url => /\/directory\.json$/.test(url)), '筛选也不下载 directory.json');
+});
+
+test('静态分块索引存在但块不可用时回退目录文件精简模式', async () => {
+  const nowIso = new Date().toISOString();
+  const precomputed = {
+    schemaVersion: 1, generatedAt: nowIso, windowEnd: null, fetchedAt: nowIso, source: 'cached',
+    metrics: { tracked: 0, pushes: 0, newToday: null, weekKnown: 0, weeklyStars: null, lastUpdated: null },
+    stats: { projects: 0 }, categories: [], boards: { surge: [], newGrowth: [], yearly: [], opportunity: [] }, business: [],
+  };
+  const index = {
+    schemaVersion: 1, generatedAt: nowIso, windowEnd: null, total: 3, chunkSize: 2, projectFields: [],
+    chunks: [{ path: 'chunk-000.json', count: 2, first: 'lost/0', last: 'lost/1' }, { path: 'chunk-001.json', count: 1, first: 'lost/2', last: 'lost/2' }],
+  };
+  const harness = staticLiteHarness({ precomputed, index, chunks: {} });
+  await harness.ready; await nextTurn();
+  const { requests, context } = harness;
+  assert.equal(context.window.githubPulse.getMode(), 'lite', '块不可用时回退目录文件精简模式');
+  assert.ok(requests.some(url => url.includes('directory/index.json')));
+  assert.ok(requests.some(url => url.includes('directory/chunk-000.json')));
+  assert.ok(requests.some(url => /\/directory\.json$/.test(url)));
 });
