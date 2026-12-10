@@ -79,6 +79,7 @@ const STATE = `(() => {
   const resources = performance.getEntriesByType('resource').map(entry => ({ name: entry.name.split('/').pop(), start: Math.round(entry.startTime) }));
   return {
     tracked: document.querySelector('#trackedCount')?.textContent || '',
+    lite: (document.querySelector('#dataStatus')?.textContent || '').includes('精简数据'),
     surgeRows: rows('#surgeBoardTable'),
     newRows: rows('#newBoardTable'),
     directoryRows: rows('#repositoryTable'),
@@ -135,15 +136,13 @@ async function main() {
       writeFileSync(join(options.out, name), Buffer.from(shot.data, 'base64'));
     };
 
-    // 1) 正常网络：请求顺序 + 全量结果
+    // 1) 正常网络：精简模式加载，不请求全量 JSON
     await navigate(`http://127.0.0.1:${options.port}/`);
-    report.final = await waitFor((state) => state.directoryRows > 0 && !state.precomputed, 45000, '全量加载');
+    report.final = await waitFor((state) => state.directoryRows > 0 && state.lite, 30000, '精简数据');
     await shoot('final.png');
-    const price = report.final.resources.find((entry) => entry.name === 'precomputed.json');
-    const big = report.final.resources.filter((entry) => entry.name !== 'precomputed.json');
     report.order = report.final.resources;
-    check('precomputed 先于全量 JSON 请求', Boolean(price && big.length && price.start <= Math.min(...big.map((entry) => entry.start))), report.order);
-    check('全量加载完成', report.final.directoryRows > 0 && report.final.tracked !== '', report.final);
+    check('正常加载不请求 45 MB 全量 JSON', !report.final.resources.some((entry) => entry.name === 'github-snapshot.json'), report.order);
+    check('精简目录与榜单可见', report.final.directoryRows > 0 && report.final.tracked !== '', report.final);
 
     // 2) 限速：预计算首屏可见，全量仍在加载
     await send('Network.emulateNetworkConditions', { offline: false, latency: 30, downloadThroughput: 300 * 1024, uploadThroughput: 100 * 1024 });
@@ -152,15 +151,15 @@ async function main() {
     await shoot('first-paint.png');
     check('预计算首屏独立可见', report.firstPaint.precomputed && report.firstPaint.tracked !== '', report.firstPaint);
     await send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-    report.replaced = await waitFor((state) => !state.precomputed && state.directoryRows > 0, 45000, '全量替换');
-    check('全量数据替换预计算', report.replaced.directoryRows > 0, report.replaced);
+    report.liteLoaded = await waitFor((state) => state.lite && state.directoryRows > 0, 30000, '精简目录');
+    check('限速恢复后精简目录完成', report.liteLoaded.directoryRows > 0, report.liteLoaded);
 
     // 3) 回退：预计算不可用时仍完整加载
-    await send('Network.setBlockedURLs', { urls: ['*precomputed.json*'] });
+    await send('Network.setBlockedURLs', { urls: ['*precomputed.json*', '*directory.json*'] });
     await navigate(`http://127.0.0.1:${options.port}/?fallback=1`);
-    report.fallback = await waitFor((state) => state.directoryRows > 0 && state.tracked !== '', 45000, '回退加载');
+    report.fallback = await waitFor((state) => state.directoryRows > 0 && state.tracked !== '' && !state.lite, 60000, '回退加载');
     await shoot('fallback.png');
-    check('预计算缺失时回退', report.fallback.directoryRows > 0, report.fallback);
+    check('预计算/目录缺失时回退完整加载', report.fallback.resources.some((entry) => entry.name === 'github-snapshot.json'), report.fallback);
     ws.close();
   } finally {
     if (chrome?.pid) {
@@ -181,7 +180,7 @@ async function main() {
     failures,
     out: options.out,
     firstPaint: report.firstPaint && { tracked: report.firstPaint.tracked, surgeRows: report.firstPaint.surgeRows, businessRows: report.firstPaint.businessRows },
-    final: report.final && { tracked: report.final.tracked, directoryRows: report.final.directoryRows },
+    final: report.final && { tracked: report.final.tracked, directoryRows: report.final.directoryRows, lite: report.final.lite },
     fallback: report.fallback && { tracked: report.fallback.tracked, directoryRows: report.fallback.directoryRows },
     order: report.order && report.order.map((entry) => `${entry.name}@${entry.start}ms`),
   }, null, 2));

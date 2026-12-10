@@ -114,7 +114,7 @@ npm run sync -- --dry --limit 5 --budget 10
 
 **可选 SQLite 工作副本（Node 22.13+）**：设置 `GITHUB_PULSE_STORE=sqlite` 后，每轮采集结束把三个 JSON 导入 `src/data/pulse.db` 并逐字节校验；`npm run store import|export|verify|stats` 可手动回填、还原、校验。数据库是本地镜像（已 gitignore），删除后可从 JSON 重建；浏览器、静态服务与 Actions artifact 仍只读 JSON。未设置该变量时行为不变，Node 20 也照常工作。
 
-**首屏预计算**：`npm run precompute` 复用浏览器同一份装配函数（`assembleSnapshot`），把结果裁剪成页面实际读取的字段，写出 `src/data/precomputed.json`（榜单、指标、分类、业务观察；已 gitignore，本地服务按白名单提供）。页面启动时先读它渲染首屏，再加载全量数据替换；文件缺失或损坏时自动回退原流程；真实数据上约 552 KB，对应 45 MB 原始 JSON，生成约 2.5 秒，榜单与浏览器现算结果逐项一致（测试覆盖）。页面只使用新鲜度合格的预计算（生成不超过 6 小时、统计日界不超过 2 天），否则跳过并等待全量数据；本机八轮计划任务在每轮采集结束后自动重建，失败只写 `.scratch/scheduled-sync/precompute-error.log`，不影响采集结果。
+**首屏预计算**：`npm run precompute` 复用浏览器同一份装配函数（`assembleSnapshot`），把结果裁剪成页面实际读取的字段，写出 `src/data/precomputed.json`（榜单、指标、分类、业务观察；已 gitignore，本地服务按白名单提供）。页面启动时先读 `precomputed.json` 渲染首屏，再读 `directory.json` 进入**精简模式**：列表、搜索、榜单、业务面板全部可用且不再请求 45 MB 全量 JSON；点击“刷新数据”才进入完整模式（实时采样与历史合并）。两份文件缺失、过期或损坏时自动回退原来的完整加载流程；真实数据上约 552 KB，对应 45 MB 原始 JSON，生成约 2.5 秒，榜单与浏览器现算结果逐项一致（测试覆盖）。页面只使用新鲜度合格的预计算（生成不超过 6 小时、统计日界不超过 2 天），否则跳过并等待全量数据；本机八轮计划任务在每轮采集结束后自动重建，失败只写 `.scratch/scheduled-sync/precompute-error.log`，不影响采集结果。
 
 ## 验证
 
@@ -141,7 +141,7 @@ CI 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 
 - `scripts/serve.mjs`：仅提供页面需要的静态文件，隐藏目录、凭据和脚本不可通过网页读取；为静态资源提供 ETag / Last-Modified，条件请求返回 304。
 - `scripts/prune-run-logs.mjs`：运行日志与覆盖日志备份的保留策略（最近 200 轮 / 14 天，覆盖备份上限 64 MB），计划任务每轮调用。
 - `src/data/pulse-store.mjs`、`scripts/pulse-store.mjs`：三个 JSON 数据集与 SQLite 工作副本之间的导入 / 导出 / 逐字节校验；`npm run store` 是命令行入口。
-- `src/data/precompute.mjs`、`scripts/precompute.mjs`：首屏预计算，把采集数据装配成只含榜单、指标、分类与业务观察的紧凑文件 `src/data/precomputed.json`；`npm run precompute` 生成。
+- `src/data/precompute.mjs`、`scripts/precompute.mjs`：首屏预计算，把采集数据装配成只含榜单、指标、分类与业务观察的紧凑文件 `src/data/precomputed.json`，以及供精简模式使用的 `src/data/directory.json`（可用工程 + 派生字段）；`npm run precompute` 生成。
 - `scripts/browser-check.mjs`：零依赖真实浏览器验收（启动本地服务与无头 Chrome，用 CDP 检查首屏/替换/回退），`npm run browser:check`。
 - `DATA_SOURCE_AUDIT.md`：修复前的审计记录；当前行为以本 README 和实现为准。
 

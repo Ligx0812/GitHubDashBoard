@@ -21,7 +21,7 @@ npm run store import   # optional SQLite working copy: JSON -> src/data/pulse.db
 npm run store:verify   # byte-compare the SQLite rebuild against the three JSON files
 npm run store:mirror   # import + verify (also runs after each collector round when GITHUB_PULSE_STORE=sqlite)
 npm run precompute     # build src/data/precomputed.json (first-screen boards/stats from the same assembleSnapshot)
-npm run browser:check  # real headless Chrome/CDP check: precomputed first paint, replacement and fallback
+npm run browser:check  # real headless Chrome/CDP check: precomputed first paint, lite directory (no 45 MB), fallback
 ```
 
 Note: on 2026-10-20 GitHub Desktop auto-stashed a large uncommitted redesign (official star-history boards, classification v2, persisted translations, docs/) as `stash@{0}`; the code was restored from that stash the same day. If anything looks missing again, check `git stash list` before assuming a revert.
