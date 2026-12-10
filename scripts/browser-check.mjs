@@ -1,5 +1,6 @@
 // 真实浏览器验收（零依赖）：启动本地静态服务与无头 Chrome，用 CDP 验证
-// 1) precomputed.json 先于全量 JSON；2) 限速下预计算首屏可见；3) 全量到达后替换；4) 预计算不可用时回退。
+// 1) 有本地 API 时进入服务端精简模式：只请求 precomputed.json + /api/*，不下载 directory.json/全量 JSON；
+// 2) 限速下预计算首屏可见；3) 页面能完成服务端目录与榜单渲染；4) API 与目录均不可用时回退完整加载。
 // 用法: node scripts/browser-check.mjs [--chrome <路径>] [--port 4199] [--debug-port 9333] [--out <目录>]
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -76,16 +77,20 @@ async function connectCdp(debugPort) {
 
 const STATE = `(() => {
   const rows = selector => document.querySelectorAll(selector + ' .repo-row').length;
-  const resources = performance.getEntriesByType('resource').map(entry => ({ name: entry.name.split('/').pop(), start: Math.round(entry.startTime) }));
+  const resources = performance.getEntriesByType('resource').map(entry => {
+    const url = new URL(entry.name);
+    return { name: url.pathname.split('/').pop(), path: url.pathname, start: Math.round(entry.startTime) };
+  });
+  const status = document.querySelector('#dataStatus')?.textContent || '';
   return {
     tracked: document.querySelector('#trackedCount')?.textContent || '',
-    lite: (document.querySelector('#dataStatus')?.textContent || '').includes('精简数据'),
+    mode: window.githubPulse?.getMode?.() || '',
+    precomputed: status.includes('预计算首屏'),
     surgeRows: rows('#surgeBoardTable'),
     newRows: rows('#newBoardTable'),
     directoryRows: rows('#repositoryTable'),
     businessRows: rows('#businessTable'),
-    precomputed: (document.querySelector('#dataStatus')?.textContent || '').includes('预计算首屏'),
-    resources: resources.filter(entry => /precomputed|github-snapshot|star-history\\.json|star-activity\\.json/.test(entry.name)),
+    resources: resources.filter(entry => /precomputed|github-snapshot|star-history\\.json|star-activity\\.json|directory\\.json|^\\/api\\//.test(entry.path)),
   };
 })()`;
 
@@ -136,30 +141,34 @@ async function main() {
       writeFileSync(join(options.out, name), Buffer.from(shot.data, 'base64'));
     };
 
-    // 1) 正常网络：精简模式加载，不请求全量 JSON
+    // 1) 正常网络：服务端精简模式，只走 API，不请求 directory.json 与全量 JSON
     await navigate(`http://127.0.0.1:${options.port}/`);
-    report.final = await waitFor((state) => state.directoryRows > 0 && state.lite, 30000, '精简数据');
+    report.final = await waitFor((state) => state.mode === 'server-lite' && state.directoryRows >= 15 && state.surgeRows > 0, 30000, '服务端精简数据');
     await shoot('final.png');
     report.order = report.final.resources;
+    const apiPaths = new Set(report.final.resources.map((entry) => entry.path));
     check('正常加载不请求 45 MB 全量 JSON', !report.final.resources.some((entry) => entry.name === 'github-snapshot.json'), report.order);
-    check('精简目录与榜单可见', report.final.directoryRows > 0 && report.final.tracked !== '', report.final);
+    check('正常加载不请求 16.7 MB directory.json', !report.final.resources.some((entry) => entry.name === 'directory.json'), report.order);
+    check('服务端精简模式请求目录与榜单接口', apiPaths.has('/api/directory') && apiPaths.has('/api/boards'), report.order);
+    check('服务端目录、榜单与业务面板可见', report.final.directoryRows >= 15 && report.final.surgeRows > 0 && report.final.businessRows > 0 && report.final.tracked !== '', report.final);
 
-    // 2) 限速：预计算首屏可见，全量仍在加载
-    await send('Network.emulateNetworkConditions', { offline: false, latency: 30, downloadThroughput: 300 * 1024, uploadThroughput: 100 * 1024 });
+    // 2) 限速：预计算首屏可见，接口数据随后到达
+    await send('Network.emulateNetworkConditions', { offline: false, latency: 30, downloadThroughput: 120 * 1024, uploadThroughput: 100 * 1024 });
     await navigate(`http://127.0.0.1:${options.port}/?slow=1`);
-    report.firstPaint = await waitFor((state) => state.precomputed && state.surgeRows > 0, 20000, '预计算首屏');
+    report.firstPaint = await waitFor((state) => state.precomputed && state.surgeRows > 0, 30000, '预计算首屏');
     await shoot('first-paint.png');
     check('预计算首屏独立可见', report.firstPaint.precomputed && report.firstPaint.tracked !== '', report.firstPaint);
     await send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-    report.liteLoaded = await waitFor((state) => state.lite && state.directoryRows > 0, 30000, '精简目录');
-    check('限速恢复后精简目录完成', report.liteLoaded.directoryRows > 0, report.liteLoaded);
+    report.liteLoaded = await waitFor((state) => state.mode === 'server-lite' && state.directoryRows >= 15, 30000, '服务端精简目录');
+    check('限速恢复后服务端精简数据完成', report.liteLoaded.directoryRows >= 15 && report.liteLoaded.surgeRows > 0, report.liteLoaded);
 
-    // 3) 回退：预计算不可用时仍完整加载
-    await send('Network.setBlockedURLs', { urls: ['*precomputed.json*', '*directory.json*'] });
+    // 3) 回退：预计算、接口与目录都不可用时仍完整加载
+    await send('Network.setBlockedURLs', { urls: ['*precomputed.json*', '*directory.json*', '*/api/*'] });
     await navigate(`http://127.0.0.1:${options.port}/?fallback=1`);
-    report.fallback = await waitFor((state) => state.directoryRows > 0 && state.tracked !== '' && !state.lite, 60000, '回退加载');
+    report.fallback = await waitFor((state) => state.directoryRows > 0 && state.tracked !== '' && state.mode === 'full', 90000, '回退加载');
     await shoot('fallback.png');
-    check('预计算/目录缺失时回退完整加载', report.fallback.resources.some((entry) => entry.name === 'github-snapshot.json'), report.fallback);
+    check('预计算/接口/目录缺失时回退完整加载', report.fallback.resources.some((entry) => entry.name === 'github-snapshot.json'), report.fallback);
+    check('回退后进入完整模式', report.fallback.mode === 'full', report.fallback);
     ws.close();
   } finally {
     if (chrome?.pid) {
@@ -179,10 +188,10 @@ async function main() {
     ok: report.ok,
     failures,
     out: options.out,
-    firstPaint: report.firstPaint && { tracked: report.firstPaint.tracked, surgeRows: report.firstPaint.surgeRows, businessRows: report.firstPaint.businessRows },
-    final: report.final && { tracked: report.final.tracked, directoryRows: report.final.directoryRows, lite: report.final.lite },
-    fallback: report.fallback && { tracked: report.fallback.tracked, directoryRows: report.fallback.directoryRows },
-    order: report.order && report.order.map((entry) => `${entry.name}@${entry.start}ms`),
+    firstPaint: report.firstPaint && { tracked: report.firstPaint.tracked, precomputed: report.firstPaint.precomputed, surgeRows: report.firstPaint.surgeRows },
+    final: report.final && { mode: report.final.mode, tracked: report.final.tracked, directoryRows: report.final.directoryRows, surgeRows: report.final.surgeRows, businessRows: report.final.businessRows },
+    fallback: report.fallback && { mode: report.fallback.mode, tracked: report.fallback.tracked, directoryRows: report.fallback.directoryRows },
+    order: report.order && report.order.map((entry) => `${entry.path}@${entry.start}ms`),
   }, null, 2));
   if (!report.ok) process.exitCode = 1;
 }
