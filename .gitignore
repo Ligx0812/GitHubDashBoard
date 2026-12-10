@@ -2,6 +2,10 @@
 .scratch/
 *.xlsx
 
+# untracked local working copies and screenshots (not part of the product)
+_backup/
+_shots/
+
 # transient collector mutex
 src/data/.sync.lock
 src/data/.sync.lock.guard

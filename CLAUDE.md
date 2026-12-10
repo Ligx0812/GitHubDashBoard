@@ -15,6 +15,8 @@ node --test tests/data.test.mjs          # single test file
 node --test --test-name-pattern "..." tests/data.test.mjs   # single test
 npm run sync           # persistent collector (scripts/sync-github-data.mjs)
 npm run sync -- --dry --limit 5 --budget 10   # preview without writing files
+npm run prune:logs     # prune over-count/expired run logs and an oversized coverage.jsonl.prev
+npm run prune:logs -- --dry-run               # report what would be deleted only
 ```
 
 Note: on 2026-10-20 GitHub Desktop auto-stashed a large uncommitted redesign (official star-history boards, classification v2, persisted translations, docs/) as `stash@{0}`; the code was restored from that stash the same day. If anything looks missing again, check `git stash list` before assuming a revert.

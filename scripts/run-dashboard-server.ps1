@@ -12,11 +12,18 @@ if (-not (Test-Path -LiteralPath $nodePath)) {
 $logDirectory = Join-Path $projectRoot '.scratch'
 New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 $logPath = Join-Path $logDirectory 'dashboard-service.log'
+# 服务日志只追加，超过 5 MB 时滚动成一份 .1 备份，避免长期运行无限增长。
+$maxLogBytes = 5MB
 $env:HOST = $ListenAddress
 $env:PORT = [string]$Port
 Set-Location -LiteralPath $projectRoot
 
 while ($true) {
+    try {
+        if ((Test-Path -LiteralPath $logPath) -and (Get-Item -LiteralPath $logPath -ErrorAction Stop).Length -gt $maxLogBytes) {
+            Move-Item -LiteralPath $logPath -Destination "$logPath.1" -Force
+        }
+    } catch { }
     $stamp = (Get-Date).ToString('o')
     Add-Content -LiteralPath $logPath -Value "$stamp starting dashboard on ${ListenAddress}:$Port" -Encoding UTF8
 

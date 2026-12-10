@@ -83,6 +83,7 @@ flowchart LR
 | `src/data/star-activity.js` | 官方历史校验、统计窗口、缓存合并、分批刷新与限额回退 | FR05、FR06、FR15 |
 | `scripts/sync-github-data.mjs` | 历史优先采集、元数据更新、新项目发现、续跑和文件发布 | FR15 |
 | `scripts/serve.mjs` | 本地静态文件白名单服务与后台采集触发 | FR01、FR15、NFR03 |
+| `scripts/prune-run-logs.mjs` | 运行日志与覆盖日志备份的保留策略 | FR15 |
 | `start-dashboard.cmd`、`scripts/start-dashboard.ps1` | Windows 后台启动、服务复用与浏览器打开 | FR15 |
 | `.github/workflows/sync-data.yml` | 定时采集、artifact 保存及数据提交 | FR15 |
 | `help.html` | 数据范围与使用说明 | FR16 |
@@ -272,7 +273,7 @@ CLI 每次正常同步先用已有可用仓库补历史，再发现和采集元�
 
 ### 本地运行
 
-执行 `npm run dev` 后服务监听 `127.0.0.1:4173`，可用 `PORT` 修改端口。`npm run preview` 使用同一个服务实现。服务默认只读；显式设置 `GITHUB_PULSE_AUTOSYNC=1` 后才通过共享协调器自动采集。已安装 v2 任务时，旧直接 CLI 自动触发将零请求退出，手动直采需 `--manual`。
+执行 `npm run dev` 后服务监听 `127.0.0.1:4173`，可用 `PORT` 修改端口。`npm run preview` 使用同一个服务实现。服务默认只读；显式设置 `GITHUB_PULSE_AUTOSYNC=1` 后才通过共享协调器自动采集。已安装 v2 任务时，旧直接 CLI 自动触发将零请求退出，手动直采需 `--manual`。运行日志与覆盖备份按保留策略清理：计划任务每轮开始前保留最近 200 轮、删除超过 14 天的运行日志，`coverage.jsonl.prev` 超过 64 MB 时删除；也可手动执行 `npm run prune:logs`。
 
 Windows 双击 `start-dashboard.cmd` 调用 PowerShell 启动脚本，复用已运行服务或以隐藏窗口启动 Node.js，并打开浏览器。日志位于 `.scratch/dashboard.log` 与 `.scratch/dashboard-error.log`。关闭浏览器不结束服务。
 
@@ -290,7 +291,7 @@ GitHub Actions 定时或手动运行采集，使用 `contents: read` 与 `action
 
 Token 仅附加到 GitHub 请求头，浏览器保存在 `sessionStorage`，不回填可见输入值；历史缓存与主题存于 `localStorage`。存储不可用时继续使用内存状态。描述、名称和翻译结果在插入 HTML 前转义，仓库 URL 从校验过的全名构造，外链使用 `noopener noreferrer`。
 
-本地服务只接受 GET 和 HEAD，并使用公共文件白名单与路径检查。返回 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 和 `Cache-Control: no-cache`；仅监听本机地址。
+本地服务只接受 GET 和 HEAD，并使用公共文件白名单与路径检查。返回 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 和 `Cache-Control: no-cache`；仅监听本机地址。文本资源附带 `ETag` 与 `Last-Modified`，`If-None-Match` / `If-Modified-Since` 命中时返回 304，数据文件保持 no-cache，让每次刷新都复核版本。
 
 页面使用原生模块、顶层 await、Fetch、AbortController 和 `AbortSignal.any`、`AbortSignal.timeout` 等能力，目标为支持这些 API 的现代浏览器。CSS 包含窄屏布局与减少动态效果设置。实际最低浏览器版本和视觉回归矩阵尚未定义。
 

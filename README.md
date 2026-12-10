@@ -10,6 +10,8 @@
 
 Windows 可直接双击项目目录中的 `start-dashboard.cmd`，自动在后台启动服务并打开浏览器；重复点击会复用已运行的服务。关闭浏览器不会关闭服务，重启电脑后再次双击即可。启动日志保存在 `.scratch/dashboard.log` 与 `.scratch/dashboard-error.log`。
 
+运行日志按保留策略自动清理：计划任务每轮开始前保留最近 200 轮、删除超过 14 天的日志，`coverage.jsonl.prev` 超过 64 MB 时删除，服务日志超过 5 MB 时滚动为 `.1` 备份；也可手动执行 `npm run prune:logs`（加 `-- --dry-run` 只统计不删除）。
+
 也可在终端运行（需要保持该终端中的服务运行）：
 
 ```bash
@@ -116,6 +118,8 @@ npm run sync -- --dry --limit 5 --budget 10
 npm test
 ```
 
+CI 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 24 上运行同一套测试；测试不需要安装任何依赖。
+
 回归测试覆盖精确 UTC 基线、同日/跨日、负净增、缺失字段、加权分类与版本迁移、分类排序、Top10/Top30、真实曲线、API 分页/限额/失败、公开性、续跑和原子保存。
 
 ## 文件
@@ -130,7 +134,8 @@ npm test
 - `scripts/fill-star-history.mjs`：按当期周/月榜缺口连续补齐历史，新统计日不受旧缓存两小时 TTL 阻挡。
 - `scripts/sync-scheduled.mjs`：协调本机八轮任务的历史补齐、元数据采集与新候选补齐，共享请求与时间预算。
 - `scripts/validate-data-artifact.mjs`：恢复与发布时校验三类 JSON，允许保留失败批次的有效进度。
-- `scripts/serve.mjs`：仅提供页面需要的静态文件，隐藏目录、凭据和脚本不可通过网页读取。
+- `scripts/serve.mjs`：仅提供页面需要的静态文件，隐藏目录、凭据和脚本不可通过网页读取；为静态资源提供 ETag / Last-Modified，条件请求返回 304。
+- `scripts/prune-run-logs.mjs`：运行日志与覆盖日志备份的保留策略（最近 200 轮 / 14 天，覆盖备份上限 64 MB），计划任务每轮调用。
 - `DATA_SOURCE_AUDIT.md`：修复前的审计记录；当前行为以本 README 和实现为准。
 
 任务配置集中在 `scripts/sync-task-config.psd1`。安装器将新版任务放入专用目录，停用根目录旧任务，入口要求 `-ScheduleRevision v2`。旧任务或旧 XML 即使被重新启用，也会被入口拦截，并写入 `.scratch/scheduled-sync/retired-entry.jsonl`。新版健康检查还要求时段完全匹配、S4U 登录方式和正确入口标识；`-InteractiveOnly` 仅用于明确不需要注销运行的环境。

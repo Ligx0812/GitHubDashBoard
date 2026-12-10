@@ -32,6 +32,30 @@ function maybeGzip(buffer, path, mtimeMs, acceptEncoding) {
   return { buffer, headers: { Vary: 'Accept-Encoding' } };
 }
 
+// 数据文件由采集器原子替换，mtime+size 变化即代表新版本；条件请求命中时省掉读文件与传输。
+function entityTag(info) {
+  return `W/"${Math.trunc(info.mtimeMs).toString(16)}-${info.size.toString(16)}"`;
+}
+
+function notModified(request, etag, mtimeMs) {
+  const ifNoneMatch = request.headers['if-none-match'];
+  if (ifNoneMatch) {
+    const target = etag.replace(/^W\//, '');
+    return ifNoneMatch.split(',').some(raw => {
+      const tag = raw.trim();
+      if (!tag) return false;
+      if (tag === '*') return true;
+      return tag.replace(/^W\//, '') === target;
+    });
+  }
+  const ifModifiedSince = request.headers['if-modified-since'];
+  if (ifModifiedSince) {
+    const since = Date.parse(ifModifiedSince);
+    if (Number.isFinite(since)) return Math.floor(mtimeMs / 1000) * 1000 <= since;
+  }
+  return false;
+}
+
 let collecting = false;
 const collectionInterval = 2 * 60 * 60 * 1000;
 async function collectIfDue() {
@@ -49,7 +73,7 @@ async function collectIfDue() {
 // Server lifetime owns local collection; closing the server stops future runs.
 // No system task or credential is installed. Existing API budgets still apply.
 setInterval(collectIfDue, collectionInterval).unref();
-createServer(async (request, response) => {
+const server = createServer(async (request, response) => {
   try {
     if (!['GET', 'HEAD'].includes(request.method)) { response.writeHead(405); return response.end(); }
     const name = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/+/, '') || 'index.html';
@@ -57,6 +81,12 @@ createServer(async (request, response) => {
     if (!path.startsWith(root + sep) || !publicFiles.has(name)) { response.writeHead(404); return response.end('Not found'); }
     const info = await stat(path);
     if (!info.isFile()) throw new Error('Not a file');
+    const etag = entityTag(info);
+    const lastModified = info.mtime.toUTCString();
+    if (notModified(request, etag, info.mtimeMs)) {
+      response.writeHead(304, { 'Cache-Control': 'no-cache', ETag: etag, 'Last-Modified': lastModified });
+      return response.end();
+    }
     const raw = await readFile(path);
     const acceptEncoding = request.headers['accept-encoding'] || '';
     const { buffer, headers: encHeaders } = maybeGzip(raw, path, info.mtimeMs, acceptEncoding);
@@ -66,8 +96,16 @@ createServer(async (request, response) => {
       'Cache-Control': 'no-cache',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
+      ETag: etag,
+      'Last-Modified': lastModified,
       ...encHeaders,
     });
     response.end(request.method === 'HEAD' ? undefined : buffer);
   } catch { response.writeHead(404); response.end('Not found'); }
-}).listen(port, host, () => { console.log(`GitHub Pulse: http://${host}:${port}`); collectIfDue(); });
+});
+server.listen(port, host, () => {
+  const address = server.address();
+  const actualPort = address && typeof address === 'object' ? address.port : port;
+  console.log(`GitHub Pulse: http://${host}:${actualPort}`);
+  collectIfDue();
+});

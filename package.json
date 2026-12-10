@@ -11,6 +11,7 @@
     "sync": "node scripts/sync-github-data.mjs",
     "sync:history": "node scripts/sync-github-data.mjs --history-only",
     "sync:fill": "node scripts/fill-star-history.mjs",
+    "prune:logs": "node scripts/prune-run-logs.mjs",
     "test": "node --test tests/*.test.mjs"
   }
 }
