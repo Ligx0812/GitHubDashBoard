@@ -24,6 +24,7 @@ const PUBLIC_FILES = {
   'src/data/history.js': 'export const DAY_MS = 86400000;\n',
   'src/data/star-activity.js': 'export const emptyStarActivity = () => ({});\n',
   'src/data/repository-state.js': 'export const mergeRepositoryRows = rows => rows;\n',
+  'src/data/precomputed.json': JSON.stringify({ schemaVersion: 1, stats: { projects: 0 } }),
 };
 
 async function startServer(t) {
@@ -84,6 +85,9 @@ test('静态文件响应带 ETag、Last-Modified 与安全头', async t => {
   assert.equal(response.headers['x-content-type-options'], 'nosniff');
   assert.equal(response.headers['referrer-policy'], 'no-referrer');
   assert.match(response.body.toString('utf8'), /GitHub Pulse/);
+  const precomputed = await httpRequest(port, '/src/data/precomputed.json');
+  assert.equal(precomputed.status, 200);
+  assert.match(precomputed.headers['content-type'], /application\/json/);
 });
 
 test('If-None-Match 命中时返回 304 且无响应体', async t => {

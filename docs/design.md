@@ -86,6 +86,8 @@ flowchart LR
 | `scripts/prune-run-logs.mjs` | 运行日志与覆盖日志备份的保留策略 | FR15 |
 | `src/data/pulse-store.mjs` | 三个 JSON 数据集与 SQLite 工作副本之间的导入、导出与逐字节校验 | FR15 |
 | `scripts/pulse-store.mjs` | `import` / `export` / `verify` / `mirror` / `stats` 命令入口 | FR15 |
+| `src/data/precompute.mjs` | 复用浏览器装配函数的首屏预计算（榜单、指标、分类、业务观察） | FR01、FR05、FR09、FR17 |
+| `scripts/precompute.mjs` | `npm run precompute` 命令入口 | FR15 |
 | `start-dashboard.cmd`、`scripts/start-dashboard.ps1` | Windows 后台启动、服务复用与浏览器打开 | FR15 |
 | `.github/workflows/sync-data.yml` | 定时采集、artifact 保存及数据提交 | FR15 |
 | `help.html` | 数据范围与使用说明 | FR16 |
@@ -154,6 +156,14 @@ status:
 - 数据库是本地镜像并已 gitignore，随时可删除；删除后由 JSON 重建，或反过来用 `export` 从数据库还原 JSON。
 - 浏览器、静态服务和 Actions artifact 继续只读三个 JSON；`import`/`export` 不改变发布顺序，也不改变“未知不补零”的数据语义。
 - 采集器只在 `GITHUB_PULSE_STORE=sqlite` 时于每轮结束执行 `mirror`（导入 + 逐字节校验），失败只告警并把退出码置 1，不阻塞本轮已保存的 JSON 结果。
+
+### 首屏预计算（准备中）
+
+`src/data/precompute.mjs` 复用浏览器同一份 `assembleSnapshot` 与选择函数，把装配结果裁剪为页面实际读取的字段，输出 `src/data/precomputed.json`：指标、分类计数、7/30 日飙升榜、3/7/30 日新建榜、近三年年度榜、商机 Top10 与两个业务观察面板。要点：
+
+- 同一份装配函数保证预计算与页面现算结果一致；测试逐项对比榜单、指标、分类、业务计数与裁剪后的字段值。
+- 产物是下一步首屏切换的数据契约，当前页面仍走原有的完整数据加载；本地静态服务按白名单提供该文件（`src/data/precomputed.json`），未生成时返回 404，页面不受影响。
+- 真实样本上约 552 KB（gzip 后更小），生成约 2.5 秒；不含完整目录，筛选后的目录与搜索仍需全量数据，切换方案见后续阶段。
 
 ## 核心计算设计
 
@@ -322,6 +332,7 @@ Token 仅附加到 GitHub 请求头，浏览器保存在 `sessionStorage`，不�
 | `tests/fill-history.test.mjs` | 新统计日补齐、已覆盖跳过、单次尝试、冷却、共享预算、截止时间与八轮阶段协调 |
 | `tests/pulse-store.test.mjs` | JSON 与 SQLite 的导入/导出逐字节一致、键顺序、事务回滚、残留清理与 CLI 退出码（Node 22.13+，旧版本自动跳过） |
 | `tests/serve-http.test.mjs` | 白名单服务 200/304、ETag/Last-Modified、gzip、405 与隐藏路径 |
+| `tests/precompute.test.mjs` | 预计算与浏览器装配结果一致、字段白名单、业务计数、CLI 与数据库数据源 |
 
 自动化验证之外还需完成实际浏览器布局与键盘操作、本地文件白名单及启动脚本、真实接口权限、Actions 和静态部署更新链路的环境验收。
 
