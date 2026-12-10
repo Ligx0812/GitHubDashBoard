@@ -7,6 +7,7 @@ import { gzipSync } from 'node:zlib';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const port = Number(process.env.PORT || 4173);
+const host = process.env.HOST || '127.0.0.1';
 const publicFiles = new Set(['index.html', 'help.html', 'app.js', 'styles.css', 'favicon.svg', 'src/data/github-data.js', 'src/data/business-verticals.js', 'src/data/business-seeds.js', 'src/data/repository-exclusions.js', 'src/data/history.js', 'src/data/star-activity.js', 'src/data/repository-state.js', 'src/data/star-activity.json', 'src/data/github-snapshot.json', 'src/data/star-history.json']);
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8' };
 // Text assets compress ~6-15x; binary (none here) would be skipped.
@@ -69,4 +70,4 @@ createServer(async (request, response) => {
     });
     response.end(request.method === 'HEAD' ? undefined : buffer);
   } catch { response.writeHead(404); response.end('Not found'); }
-}).listen(port, '127.0.0.1', () => { console.log(`GitHub Pulse: http://localhost:${port}`); collectIfDue(); });
+}).listen(port, host, () => { console.log(`GitHub Pulse: http://${host}:${port}`); collectIfDue(); });
