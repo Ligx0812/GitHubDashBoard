@@ -447,3 +447,122 @@ test('首屏先渲染预计算，全量数据到达后替换', async () => {
   assert.equal(get('#trackedCount').textContent, '1');
   assert.doesNotMatch(get('#surgeBoardTable').innerHTML, /pre\/a/);
 });
+
+// 服务端精简模式：预计算首屏 + /api/boards + /api/directory，不下载 directory.json，也不进入全量模式。
+function serverLiteHarness(precomputed, api) {
+  const elements = new Map();
+  const get = (selector) => { if (!elements.has(selector)) elements.set(selector, element()); return elements.get(selector); };
+  const document = { body: element(), hidden: false, querySelector: get, querySelectorAll: () => [], addEventListener() {} };
+  const storage = { getItem: () => null, setItem() {}, removeItem() {} };
+  const requests = [];
+  const state = { loadSaved: 0 };
+  const fetchStub = async (url) => {
+    const target = String(url);
+    requests.push(target);
+    const parsed = new URL(target, 'http://localhost');
+    if (parsed.pathname.endsWith('/precomputed.json')) return { ok: true, json: async () => precomputed };
+    if (parsed.pathname.endsWith('/api/directory') || parsed.pathname.endsWith('/api/boards')) return api(parsed);
+    if (parsed.pathname.endsWith('/directory.json')) {
+      return { ok: true, json: async () => ({ schemaVersion: 1, generatedAt: precomputed.generatedAt, projects: [
+        { fullName: 'file/lite', name: 'lite', stars: 5, availability: 'available', fetchedAt: new Date().toISOString() },
+      ] }) };
+    }
+    return { ok: false, status: 404 };
+  };
+  const context = vm.createContext({ ...data, ...business, document, window: {}, sessionStorage: storage, localStorage: storage,
+    fetch: fetchStub, loadDashboardData: async () => { state.loadSaved += 1; throw new Error('不应进入全量模式'); },
+    fetchGitHubProjects: async () => { throw new Error('offline'); }, refreshStarActivity: async (_projects, cache) => cache,
+    AbortController, setTimeout: (fn, ms) => setTimeout(fn, ms)?.unref?.() ?? 1, clearTimeout, setInterval: () => 1 });
+  return { get, requests, state, context, ready: vm.runInContext(`(async () => { ${source}\n })()`, context, { filename: 'app.js' }) };
+}
+
+test('服务端精简模式只用接口渲染，目录分页与筛选改走 API', async () => {
+  const nowIso = new Date().toISOString();
+  const precomputed = {
+    schemaVersion: 1, generatedAt: nowIso, windowEnd: null, fetchedAt: nowIso, source: 'cached',
+    metrics: { tracked: 42, pushes: 42, newToday: 3, weekKnown: 40, weeklyStars: 1234, lastUpdated: nowIso },
+    stats: { projects: 42 }, categories: [{ id: 'web', label: 'Web', count: 30 }],
+    boards: {
+      surge: [{ days: 7, field: 'weekAdded', limit: 30, windowEnd: null,
+        coverage: { eligible: 1, candidates: 1, pending: 0, accelerating: 0 }, projects: [{ fullName: 'pre/a', name: 'a', stars: 5, availability: 'available' }] }],
+      newGrowth: [], yearly: [], opportunity: [],
+    },
+    business: [],
+  };
+  const pageOne = { schemaVersion: 1, generatedAt: nowIso, windowEnd: null, total: 20, page: 1, pageSize: 15, pages: 2,
+    projects: Array.from({ length: 15 }, (_, index) => ({ fullName: `dir/${index}`, name: `dir-${index}`, stars: 100 - index,
+      availability: 'available', weekAdded: 10 - index, activityWindowEnd: null })) };
+  const pageTwo = { ...pageOne, page: 2, projects: pageOne.projects.slice(0, 5).map((project, index) => ({ ...project, fullName: `dir/${15 + index}` })) };
+  const boardsFor = (category, query) => ({
+    schemaVersion: 1, windowEnd: null,
+    surgeBoards: [{ days: 7, field: 'weekAdded', limit: 30, windowEnd: null,
+      coverage: { eligible: 2, candidates: 42, pending: 40, accelerating: 0 },
+      projects: [{ fullName: `api/surge-${category}-${query || 'none'}`, name: 's', stars: 7, availability: 'available' },
+        { fullName: 'api/surge-2', name: 's2', stars: 6, availability: 'available' }] }],
+    newGrowthBoards: [{ days: 7, field: 'weekAdded', limit: 10, windowStart: null, windowEnd: null,
+      coverage: { candidates: 2, eligible: 1, pending: 1, createdAtUnknown: 0, windowPending: 0 },
+      projects: [{ fullName: 'api/new', name: 'n', stars: 4, availability: 'available' }] }],
+    yearlyTop30: [{ year: new Date().getUTCFullYear(), projects: [{ fullName: 'api/year', name: 'y', stars: 3, availability: 'available' }], coverage: { candidates: 1, eligible: 1 } }],
+    opportunity: [{ fullName: 'api/opp', name: 'o', stars: 2, availability: 'available', opportunityScore: 90 }],
+    business: [{ id: 'ecommerce', label: '电商与零售', windowLabel: '2023-12-10', maintenanceLabel: '2024-12-10', count: 3, filteredCount: 2,
+      projects: [{ fullName: 'api/biz-1', name: 'b1', stars: 2, availability: 'available', weekAdded: 1, activityWindowEnd: null },
+        { fullName: 'api/biz-2', name: 'b2', stars: 1, availability: 'available', weekAdded: 1, activityWindowEnd: null }] }],
+  });
+  const harness = serverLiteHarness(precomputed, (parsed) => {
+    if (parsed.pathname.endsWith('/api/directory')) {
+      const page = Number(parsed.searchParams.get('page') || '1');
+      return { ok: true, json: async () => page === 2 ? pageTwo : pageOne };
+    }
+    return { ok: true, json: async () => boardsFor(parsed.searchParams.get('category') || 'all', parsed.searchParams.get('query') || '') };
+  });
+  await harness.ready; await nextTurn();
+  const { get, requests, state, context } = harness;
+  assert.equal(state.loadSaved, 0, '服务端精简模式不得调用 loadDashboardData');
+  assert.ok(!requests.some(url => url.includes('directory.json')), '不得下载 directory.json');
+  assert.equal(context.window.githubPulse.getMode(), 'server-lite');
+  assert.equal(rowCount(get('#repositoryTable').innerHTML), 15);
+  assert.equal(get('#pageStatus').textContent, '第 1 / 2 页');
+  assert.ok(get('#repositoryTable').innerHTML.includes('dir/0'));
+  assert.ok(get('#surgeBoardTable').innerHTML.includes('api/surge-all-none'));
+  assert.ok(get('#newBoardTable').innerHTML.includes('api/new'));
+  assert.ok(get('#yearlyBoard').innerHTML.includes('api/year'));
+  assert.ok(get('#opportunityTable').innerHTML.includes('api/opp'));
+  assert.ok(get('#businessTable').innerHTML.includes('api/biz-1'));
+  assert.equal(get('#trackedCount').textContent, '42');
+  assert.match(get('#dataStatus').textContent, /精简数据/);
+  // 目录翻页只请求 /api/directory，并复用当前筛选。
+  await get('#loadMore').emit('click'); await nextTurn();
+  assert.equal(get('#pageStatus').textContent, '第 2 / 2 页');
+  assert.equal(rowCount(get('#repositoryTable').innerHTML), 5);
+  assert.ok(requests.some(url => url.includes('/api/directory') && url.includes('page=2')));
+  // 领域筛选同时刷新目录与榜单/业务接口。
+  const before = requests.length;
+  await get('#categoryTabs').emit('click', { target: { closest: () => ({ dataset: { category: 'ai' } }) } });
+  await nextTurn();
+  const filterRequests = requests.slice(before);
+  assert.ok(filterRequests.some(url => url.includes('/api/directory') && url.includes('category=ai')));
+  assert.ok(filterRequests.some(url => url.includes('/api/boards') && url.includes('category=ai')));
+  assert.ok(get('#surgeBoardTable').innerHTML.includes('api/surge-ai-none'));
+  // 搜索（防抖）同样刷新两个接口。
+  get('#searchInput').value = 'star';
+  await get('#searchInput').emit('input');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.ok(requests.some(url => url.includes('/api/boards') && url.includes('query=star')));
+});
+
+test('接口不可用时回退目录文件精简模式', async () => {
+  const nowIso = new Date().toISOString();
+  const precomputed = {
+    schemaVersion: 1, generatedAt: nowIso, windowEnd: null, fetchedAt: nowIso, source: 'cached',
+    metrics: { tracked: 42, pushes: 42, newToday: 3, weekKnown: 40, weeklyStars: 1234, lastUpdated: nowIso },
+    stats: { projects: 42 }, categories: [], boards: { surge: [], newGrowth: [], yearly: [], opportunity: [] }, business: [],
+  };
+  const harness = serverLiteHarness(precomputed, () => ({ ok: false, status: 404 }));
+  await harness.ready; await nextTurn();
+  const { get, requests, state, context } = harness;
+  assert.equal(state.loadSaved, 0, '目录文件可用时不应进入全量模式');
+  assert.equal(context.window.githubPulse.getMode(), 'lite');
+  assert.ok(requests.some(url => url.includes('directory.json')));
+  assert.equal(rowCount(get('#repositoryTable').innerHTML), 1);
+  assert.ok(get('#repositoryTable').innerHTML.includes('file/lite'));
+});

@@ -8,6 +8,20 @@ import { once } from 'node:events';
 import { request } from 'node:http';
 import { gunzipSync } from 'node:zlib';
 
+// 榜单接口用共同截止日筛选，固定日期会让测试随时间漂移；这里以当天 UTC 零点为窗口。
+const WINDOW_END = (() => { const date = new Date(); date.setUTCHours(0, 0, 0, 0); return date.toISOString(); })();
+const hoursAgo = (hours) => new Date(Date.now() - hours * 3600000).toISOString();
+const DIRECTORY_PROJECTS = [
+  { fullName: 'owner/star', name: 'star', stars: 50, availability: 'available', category: 'web',
+    weekAdded: 3, threeDayAdded: 1, monthAdded: 5, activityWindowEnd: WINDOW_END,
+    createdAt: hoursAgo(48), pushedAt: hoursAgo(2), fetchedAt: hoursAgo(1),
+    businessTags: ['ecommerce'], businessLabels: ['电商'], opportunityScore: 60 },
+  { fullName: 'owner/ai', name: 'ai', stars: 10, availability: 'available', category: 'ai',
+    weekAdded: 9, threeDayAdded: 4, monthAdded: 12, activityWindowEnd: WINDOW_END,
+    createdAt: hoursAgo(60), pushedAt: hoursAgo(3), fetchedAt: hoursAgo(1),
+    businessTags: [], businessLabels: [], opportunityScore: 80 },
+];
+
 const PUBLIC_FILES = {
   'index.html': '<!doctype html><title>GitHub Pulse</title><main>dashboard</main>',
   'help.html': '<!doctype html><title>帮助</title>',
@@ -25,10 +39,7 @@ const PUBLIC_FILES = {
   'src/data/star-activity.js': 'export const emptyStarActivity = () => ({});\n',
   'src/data/repository-state.js': 'export const mergeRepositoryRows = rows => rows;\n',
   'src/data/precomputed.json': JSON.stringify({ schemaVersion: 1, stats: { projects: 0 } }),
-  'src/data/directory.json': JSON.stringify({ schemaVersion: 1, generatedAt: new Date().toISOString(), windowEnd: null, projects: [
-    { fullName: 'owner/star', name: 'star', stars: 50, availability: 'available', category: 'web', weekAdded: 3, activityWindowEnd: '2026-12-10T00:00:00.000Z' },
-    { fullName: 'owner/ai', name: 'ai', stars: 10, availability: 'available', category: 'ai', weekAdded: 9, activityWindowEnd: '2026-12-10T00:00:00.000Z' },
-  ] }),
+  'src/data/directory.json': JSON.stringify({ schemaVersion: 1, generatedAt: new Date().toISOString(), windowEnd: null, projects: DIRECTORY_PROJECTS }),
 };
 
 async function startServer(t) {
@@ -169,4 +180,50 @@ test('目录分页 API：排序、筛选与参数校验', async t => {
   assert.equal(search.total, 1);
   assert.equal((await httpRequest(port, '/api/directory?pageSize=0')).status, 400);
   assert.equal((await httpRequest(port, '/api/directory?page=abc')).status, 400);
+});
+
+test('榜单 API：返回与页面同源的筛选榜单与业务面板', async t => {
+  const { port } = await startServer(t);
+  const response = await httpRequest(port, '/api/boards');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['cache-control'], 'no-cache');
+  const body = JSON.parse(response.body.toString('utf8'));
+  assert.equal(body.schemaVersion, 1);
+  assert.equal(body.windowEnd, WINDOW_END);
+  assert.equal(body.surgeBoards.length, 2, '7 日与 30 日两个飙升榜');
+  assert.equal(body.newGrowthBoards.length, 3, '3/7/30 日三个新建榜');
+  assert.equal(body.yearlyTop30.length, 4);
+  assert.equal(body.opportunity.length, 2);
+  const week = body.surgeBoards.find(board => board.days === 7);
+  assert.deepEqual(week.projects.map(project => project.fullName), ['owner/ai', 'owner/star'], '与页面一致：周新增优先');
+  assert.equal(week.coverage.candidates, 2);
+  assert.equal(week.coverage.eligible, 2);
+  assert.ok(!('rank' in week.projects[0]), '与 precomputed.json 一样裁掉 rank');
+  const threeDay = body.newGrowthBoards.find(board => board.days === 3);
+  assert.deepEqual(threeDay.projects.map(project => project.fullName), ['owner/ai', 'owner/star']);
+  assert.ok(threeDay.windowStart);
+  assert.equal(body.opportunity[0].fullName, 'owner/ai', '商机分从高到低');
+  const business = body.business.find(panel => panel.id === 'ecommerce');
+  assert.equal(business.count, 1);
+  assert.equal(business.filteredCount, 1);
+  assert.deepEqual(business.projects.map(project => project.fullName), ['owner/star']);
+  assert.match(business.windowLabel, /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(business.maintenanceLabel, /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(body.yearlyTop30.reduce((sum, group) => sum + group.projects.length, 0), 2);
+  const ai = JSON.parse((await httpRequest(port, '/api/boards?category=ai')).body.toString('utf8'));
+  assert.deepEqual(ai.surgeBoards.find(board => board.days === 7).projects.map(project => project.fullName), ['owner/ai']);
+  assert.equal(ai.business.find(panel => panel.id === 'ecommerce').count, 1, '业务面板与页面一致：忽略领域筛选');
+  const search = JSON.parse((await httpRequest(port, '/api/boards?query=star')).body.toString('utf8'));
+  assert.deepEqual(search.surgeBoards.find(board => board.days === 7).projects.map(project => project.fullName), ['owner/star']);
+  assert.equal(search.opportunity.length, 1);
+  assert.equal(search.business.find(panel => panel.id === 'ecommerce').filteredCount, 1, '业务面板跟随搜索词');
+});
+
+test('榜单 API：参数校验与目录缺失', async t => {
+  const { root, port } = await startServer(t);
+  assert.equal((await httpRequest(port, '/api/boards?category=unknown')).status, 400);
+  assert.equal((await httpRequest(port, `/api/boards?query=${'x'.repeat(201)}`)).status, 400);
+  assert.equal((await httpRequest(port, '/api/boards?category=all')).status, 200);
+  rmSync(join(root, 'src/data/directory.json'));
+  assert.equal((await httpRequest(port, '/api/boards')).status, 404);
 });

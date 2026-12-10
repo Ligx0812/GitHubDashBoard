@@ -36,6 +36,11 @@ const S = {
   hasRendered: false,
   discoveryYearCursor: 0,
   searchTimer: undefined,
+  liteMode: false,
+  serverLite: false,
+  serverBoards: null,
+  serverDirectory: null,
+  serverSeq: 0,
 };
 try {
   const cached = JSON.parse(localStorage.getItem('githubPulse.starActivity.v1') || 'null');
@@ -96,7 +101,7 @@ function allBusinessProjects(verticalId = 'ecommerce') {
 }
 const sorted = (list, field, limit) => list.filter((project) => known(project[field])).slice().sort((a, b) => b[field] - a[field] || (b.stars || 0) - (a.stars || 0) || a.fullName.localeCompare(b.fullName)).slice(0, limit);
 function directoryProjects(list) {
-  const end = S.precomputedWindowEnd || growthWindowEnd(S.snapshot);
+  const end = S.precomputedWindowEnd || (S.snapshot ? growthWindowEnd(S.snapshot) : null);
   const comparableGrowth = project => end && project.activityWindowEnd === end && known(project.weekAdded) ? project.weekAdded : -1;
   return list.slice().sort((a, b) => comparableGrowth(b) - comparableGrowth(a) || (known(b.stars) ? b.stars : -1) - (known(a.stars) ? a.stars : -1) || a.fullName.localeCompare(b.fullName));
 }
@@ -126,7 +131,8 @@ function row(project, index, field = 'stars', scope = 'directory') {
   const accel = project.accelerating
     ? `<span class="accel-badge" title="本周官方新增达到上周 3 倍以上">${icon('rise')} ${project.accelerationRatio !== null ? `×${project.accelerationRatio >= 10 ? Math.round(project.accelerationRatio) : project.accelerationRatio.toFixed(1)}` : '新爆发'}</span>` : '';
   const baseGrowthLabel = { weekAdded: '7 日新增', monthAdded: '30 日新增', threeDayAdded: '3 日新增', weekStars: '7 日净增', monthStars: '30 日净增' }[field];
-  const staleGrowth = (scope === 'directory' || businessScope) && known(project[field]) && project.activityWindowEnd !== (S.precomputedWindowEnd || growthWindowEnd(S.snapshot));
+  const commonWindowEnd = S.precomputedWindowEnd || (S.snapshot ? growthWindowEnd(S.snapshot) : null);
+  const staleGrowth = (scope === 'directory' || businessScope) && known(project[field]) && project.activityWindowEnd !== commonWindowEnd;
   const growthLabel = staleGrowth ? `缓存 ${baseGrowthLabel} · 截至 ${cutoffLabel(project.activityWindowEnd)}` : baseGrowthLabel;
   return `<article class="repo-row">
     <span class="repo-rank">${String(index + 1).padStart(2, '0')}</span>
@@ -198,26 +204,29 @@ function renderDirectory(list) {
   $('#loadMore').hidden = pages <= 1;
   $('#previousPage').hidden = pages <= 1;
 }
-function renderBusinessPanel(verticalId) {
+function renderBusinessPanel(verticalId, source = null) {
   const vertical = BUSINESS_VERTICAL_BY_ID[verticalId];
   const panel = BUSINESS_PANELS[verticalId];
   if (!vertical || !panel) return;
   const { prefix, emptyLabel } = panel;
-  const all = allBusinessProjects(verticalId);
-  const list = businessProjects(verticalId);
+  // 服务端精简模式传入 /api/boards 的已排序业务列表；null 时仍用本地快照现算。
+  const total = source ? Number(source.count) || 0 : allBusinessProjects(verticalId).length;
+  const list = source ? (Array.isArray(source.projects) ? source.projects : []) : directoryProjects(businessProjects(verticalId));
   const pages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
   S.businessPages[verticalId] = Math.min(Math.max(S.businessPages[verticalId] || 1, 1), pages);
   const page = S.businessPages[verticalId];
   const offset = (page - 1) * PAGE_SIZE;
-  const browse = directoryProjects(list).slice(offset, offset + PAGE_SIZE);
+  const browse = list.slice(offset, offset + PAGE_SIZE);
   markup(`#${prefix}Table`, browse.map((p, i) => row(p, offset + i, 'weekAdded', verticalId)).join('') || empty(
     $('#searchInput').value.trim() ? `当前搜索条件下没有匹配的${vertical.label}工程。` : `当前样本中还没有近三年创建、近两年有维护的${vertical.label}工程。`,
     `暂无${emptyLabel}`));
   const filtered = Boolean($('#searchInput').value.trim());
-  $(`#${prefix}NavCount`).textContent = number(all.length);
-  $(`#${prefix}Count`).textContent = filtered ? `${number(list.length)} / 全部 ${number(all.length)} 个` : `全部 ${number(all.length)} 个`;
-  $(`#${prefix}Subtitle`).textContent = `近三年创建 · 近两年有维护 · 按 7 日新增排序 · 共 ${number(all.length)} 个`;
-  $(`#${prefix}Note`).textContent = `业务识别基于仓库 topics、描述与名称中的${vertical.description}等关键词；仅展示 ${businessWindowLabel(Date.now(), vertical.windowYears)} 之后创建、且 ${businessMaintenanceLabel(Date.now(), vertical.maintenanceYears)} 之后有推送维护、当前可访问的已采样工程。覆盖当前样本，不是 GitHub 全站。`;
+  $(`#${prefix}NavCount`).textContent = number(total);
+  $(`#${prefix}Count`).textContent = filtered ? `${number(list.length)} / 全部 ${number(total)} 个` : `全部 ${number(total)} 个`;
+  $(`#${prefix}Subtitle`).textContent = `近三年创建 · 近两年有维护 · 按 7 日新增排序 · 共 ${number(total)} 个`;
+  const windowLabel = source?.windowLabel || businessWindowLabel(Date.now(), vertical.windowYears);
+  const maintenanceLabel = source?.maintenanceLabel || businessMaintenanceLabel(Date.now(), vertical.maintenanceYears);
+  $(`#${prefix}Note`).textContent = `业务识别基于仓库 topics、描述与名称中的${vertical.description}等关键词；仅展示 ${windowLabel} 之后创建、且 ${maintenanceLabel} 之后有推送维护、当前可访问的已采样工程。覆盖当前样本，不是 GitHub 全站。`;
   $(`#${prefix}PageStatus`).textContent = list.length
     ? `第 ${page} / ${pages} 页 · ${offset + 1}–${offset + browse.length} / ${number(list.length)} 个` : '0 个工程';
   $(`#${prefix}Prev`).disabled = page <= 1;
@@ -228,23 +237,30 @@ function renderBusinessPanel(verticalId) {
 function renderBusiness() {
   for (const vertical of BUSINESS_VERTICALS) renderBusinessPanel(vertical.id);
 }
-function renderRankings(list) {
-  const surgeConfig = SURGE_BOARDS.find((b) => b.days === S.surgeDays) || SURGE_BOARDS[0];
-  const surge = selectSurgeProjects(S.snapshot, { ...surgeConfig, category: S.category, query: $('#searchInput').value });
+function renderSurgeBoard(surge, config, fallback) {
   $('#surgeSubtitle').textContent = `${S.surgeDays} 日增星 · 截至 ${cutoffLabel(surge.windowEnd)} · ${surge.coverage.eligible}/${surge.coverage.candidates} 个可排名 · 样本榜`;
   $('#surgeNote').textContent = surge.windowEnd
     ? `统计至 ${new Date(surge.windowEnd).toLocaleString('zh-CN', { hour12: false })}（不含）。GitHub 官方历史 · 覆盖 ${surge.coverage.eligible}/${surge.coverage.candidates} 个工程，待补 ${surge.coverage.pending} 个；其中 ${surge.coverage.accelerating} 个加速上升（🚀 本周新增 ≥ 上周 3 倍）。样本排行，非全站 Top。`
     : '等待官方统计日界；历史缓存就绪后自动排名。';
-  renderBoard('#surgeBoardTable', '#surgeExpand', surge.projects, surgeConfig.field, S.expandedBoards.surge, surgeConfig.limit, empty(
-    S.activityLoading ? '正在获取官方历史，成功记录会即时展示。' : S.activityCache.status?.message || '已收录工程的完整官方历史待补齐；限额时可配置 Token 后重试。',
-    '暂无历史完整的工程'));
-  const newConfig = NEW_GROWTH_BOARDS.find((b) => b.days === S.newDays) || NEW_GROWTH_BOARDS[1];
-  const board = selectNewProjectGrowth(S.snapshot, { ...newConfig, category: S.category, query: $('#searchInput').value });
+  renderBoard('#surgeBoardTable', '#surgeExpand', surge.projects || [], config.field, S.expandedBoards.surge, surge.limit ?? config.limit, fallback);
+}
+function renderNewBoard(board, config, fallback) {
   const { field, coverage } = board;
   const window = board.windowStart ? `${new Date(board.windowStart).toLocaleString('zh-CN', { hour12: false })} 至 ${new Date(board.windowEnd).toLocaleString('zh-CN', { hour12: false })}` : '等待官方统计日界';
   $('#newSubtitle').textContent = `${S.newDays} 日内新建 · 截至 ${cutoffLabel(board.windowEnd)} · ${coverage.eligible}/${coverage.candidates} 个可排名 · 样本榜`;
   $('#newNote').textContent = `${window}（结束时刻不含）。GitHub 官方历史 · 覆盖 ${coverage.eligible}/${coverage.candidates} 个新建工程，待补 ${coverage.pending} 个${coverage.windowPending ? `；另有 ${coverage.windowPending} 个近期工程等待确定日界` : ''}；当前筛选 ${coverage.createdAtUnknown} 个创建时间未知。样本排行，非全站 Top。`;
-  renderBoard('#newBoardTable', '#newExpand', board.projects, field, S.expandedBoards.new, newConfig.limit, empty(
+  renderBoard('#newBoardTable', '#newExpand', board.projects || [], field, S.expandedBoards.new, config.limit, fallback);
+}
+function renderRankings(list) {
+  const surgeConfig = SURGE_BOARDS.find((b) => b.days === S.surgeDays) || SURGE_BOARDS[0];
+  const surge = selectSurgeProjects(S.snapshot, { ...surgeConfig, category: S.category, query: $('#searchInput').value });
+  renderSurgeBoard(surge, surgeConfig, empty(
+    S.activityLoading ? '正在获取官方历史，成功记录会即时展示。' : S.activityCache.status?.message || '已收录工程的完整官方历史待补齐；限额时可配置 Token 后重试。',
+    '暂无历史完整的工程'));
+  const newConfig = NEW_GROWTH_BOARDS.find((b) => b.days === S.newDays) || NEW_GROWTH_BOARDS[1];
+  const board = selectNewProjectGrowth(S.snapshot, { ...newConfig, category: S.category, query: $('#searchInput').value });
+  const { coverage } = board;
+  renderNewBoard(board, newConfig, empty(
     S.activityLoading ? '正在获取官方历史，成功记录会即时展示。' : S.activityCache.status?.message || (coverage.candidates || coverage.windowPending ? '新建候选的完整官方历史待补齐；限额时可配置 Token 后重试。' : '当前窗口没有符合筛选条件且历史完整的新建工程。'),
     coverage.candidates || coverage.windowPending ? '新建工程历史待获取' : '暂无匹配的新建工程'));
   markup('#opportunityTable', sorted(list, 'opportunityScore', 10).map((p, i) => row(p, i, 'opportunityScore', 'opportunity')).join('') || empty('研究评分所需的增长或活跃度数据不足，暂不排名。', '等待完整研究数据'));
@@ -289,6 +305,8 @@ function renderAll() {
 async function refresh({ silent = false } = {}) {
   if (S.busy) return;
   S.liteMode = false;
+  S.serverLite = false;
+  S.serverSeq += 1;
   S.busy = true; $('#refreshButton').disabled = true; $('#refreshButton').classList.add('loading');
   const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 35000);
   try {
@@ -345,9 +363,10 @@ $('#refreshButton').addEventListener('click', () => {
   refresh();
 });
 function resetBrowsing() { S.browsePage = 1; for (const vertical of BUSINESS_VERTICALS) S.businessPages[vertical.id] = 1; S.activityLimit = 5; S.expandedBoards.surge = false; S.expandedBoards.new = false; }
-$('#searchInput').addEventListener('input', () => { clearTimeout(S.searchTimer); S.searchTimer = setTimeout(() => { resetBrowsing(); renderAll(); }, 150); });
+$('#searchInput').addEventListener('input', () => { clearTimeout(S.searchTimer); S.searchTimer = setTimeout(() => { resetBrowsing(); refreshView({ boards: true }); }, 150); });
 $('#searchInput').addEventListener('keydown', (event) => { if (event.key === 'Enter') $('#repositoryTable a')?.click(); });
 function changePage(direction) {
+  if (S.serverLite) return changeServerPage(direction);
   S.browsePage += direction;
   renderDirectory(projects());
   $('#directory').scrollIntoView?.({ block: 'start' });
@@ -357,7 +376,11 @@ $('#loadMore').addEventListener('click', () => changePage(1));
 $('#previousPage').addEventListener('click', () => changePage(-1));
 function changeBusinessPage(verticalId, direction) {
   S.businessPages[verticalId] = (S.businessPages[verticalId] || 1) + direction;
-  renderBusinessPanel(verticalId);
+  if (S.serverLite) {
+    const panel = (S.serverBoards?.business || []).find((entry) => entry.id === verticalId);
+    if (!panel) return;
+    renderBusinessPanel(verticalId, panel);
+  } else renderBusinessPanel(verticalId);
   const section = BUSINESS_PANELS[verticalId]?.section;
   $(`#${section}`).scrollIntoView?.({ block: 'start' });
   $(`#${section}`).focus({ preventScroll: true });
@@ -369,17 +392,18 @@ for (const vertical of BUSINESS_VERTICALS) {
   $(`#${prefix}Prev`).addEventListener('click', () => changeBusinessPage(vertical.id, -1));
 }
 $('#activityExpand').addEventListener('click', () => {
+  if (S.serverLite) return; // 服务端精简模式不包含 24 小时活动明细。
   const count = projects().filter(p => validDate(p.pushedAt) && Date.now() - Date.parse(p.pushedAt) >= 0 && Date.now() - Date.parse(p.pushedAt) <= DAY).length;
   S.activityLimit = S.activityLimit >= count ? 5 : S.activityLimit + 30;
   renderActivity(projects());
 });
-$('#categoryTabs').addEventListener('click', (event) => { const button = event.target.closest('[data-category]'); if (button) { S.category = button.dataset.category; resetBrowsing(); renderAll(); $(`#categoryTabs [data-category="${S.category}"]`)?.focus({ preventScroll: true }); } });
-$('#surgeTabs').addEventListener('click', (event) => { const button = event.target.closest('[data-days]'); if (!button) return; S.surgeDays = Number(button.dataset.days); S.expandedBoards.surge = false; $$('#surgeTabs .category-tab').forEach((tab) => { const active = tab === button; tab.classList.toggle('active', active); tab.setAttribute('aria-pressed', active); }); renderAll(); });
-$('#newTabs').addEventListener('click', (event) => { const button = event.target.closest('[data-days]'); if (!button) return; S.newDays = Number(button.dataset.days); S.expandedBoards.new = false; $$('#newTabs .category-tab').forEach((tab) => { const active = tab === button; tab.classList.toggle('active', active); tab.setAttribute('aria-pressed', active); }); renderAll(); });
+$('#categoryTabs').addEventListener('click', (event) => { const button = event.target.closest('[data-category]'); if (button) { S.category = button.dataset.category; resetBrowsing(); refreshView({ boards: true }).then(() => $(`#categoryTabs [data-category="${S.category}"]`)?.focus({ preventScroll: true })); } });
+$('#surgeTabs').addEventListener('click', (event) => { const button = event.target.closest('[data-days]'); if (!button) return; S.surgeDays = Number(button.dataset.days); S.expandedBoards.surge = false; $$('#surgeTabs .category-tab').forEach((tab) => { const active = tab === button; tab.classList.toggle('active', active); tab.setAttribute('aria-pressed', active); }); renderView(); });
+$('#newTabs').addEventListener('click', (event) => { const button = event.target.closest('[data-days]'); if (!button) return; S.newDays = Number(button.dataset.days); S.expandedBoards.new = false; $$('#newTabs .category-tab').forEach((tab) => { const active = tab === button; tab.classList.toggle('active', active); tab.setAttribute('aria-pressed', active); }); renderView(); });
 for (const [key, table, trigger, heading] of [['surge', '#surgeBoardTable', '#surgeExpand', '#surging'], ['new', '#newBoardTable', '#newExpand', '#rankings']]) {
   $(trigger).addEventListener('click', () => {
     S.expandedBoards[key] = !S.expandedBoards[key];
-    renderRankings(projects());
+    if (S.serverLite) renderServerRankings(); else renderRankings(projects());
     if (S.expandedBoards[key]) $(table).querySelector?.('.repo-row:nth-child(6) .repo-link')?.focus();
     else { $(heading).scrollIntoView?.({ block: 'start' }); $(heading).focus({ preventScroll: true }); }
   });
@@ -393,10 +417,14 @@ document.addEventListener('toggle', (event) => {
 }, true);
 $('#themeToggle').addEventListener('click', () => { const light = document.body.classList.toggle('light'); try { localStorage.setItem('githubPulse.theme', light ? 'light' : 'dark'); } catch {} });
 $('#translateButton').addEventListener('click', async () => {
-  if (!S.snapshot) return;
+  if (!S.snapshot && !S.serverDirectory) return;
   const button = $('#translateButton'); button.disabled = true;
   const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 20000);
-  try { const result = await translateProjects(directoryProjects(projects()).slice((S.browsePage - 1) * PAGE_SIZE, S.browsePage * PAGE_SIZE), { signal: controller.signal }); renderAll();
+  // 服务端精简模式只有当前目录页，直接翻译这一页的仓库对象。
+  const pageProjects = S.serverLite
+    ? (S.serverDirectory?.projects || [])
+    : directoryProjects(projects()).slice((S.browsePage - 1) * PAGE_SIZE, S.browsePage * PAGE_SIZE);
+  try { const result = await translateProjects(pageProjects, { signal: controller.signal }); if (S.serverLite) renderServerDirectory(); else renderAll();
     const used = Object.entries(result.providers || {}).filter(([, n]) => n).map(([name]) => name === 'google' ? 'Google 翻译' : 'MyMemory');
     toast(`已翻译 ${result.translated}/${result.total} 条描述${used.length ? `（${used.join('、')}）` : ''}；未成功的保留原文。`); }
   catch { toast('翻译服务暂不可用，保留原文。'); }
@@ -426,7 +454,7 @@ window.addEventListener?.('hashchange', syncNavigation);
 syncNavigation();
 function alignInitialNavigation() {
   const view = window.location?.hash.slice(1);
-  if (S.snapshot && viewLabels[view]) $(`#${view}`).scrollIntoView?.({ block: 'start', behavior: 'instant' });
+  if ((S.snapshot || S.serverLite) && viewLabels[view]) $(`#${view}`).scrollIntoView?.({ block: 'start', behavior: 'instant' });
 }
 window.addEventListener?.('load', () => window.requestAnimationFrame?.(alignInitialNavigation), { once: true });
 // 按实际滚动位置更新导航，不向浏览器历史追加滚动记录。
@@ -458,17 +486,25 @@ document.addEventListener('keydown', (event) => { if ((event.ctrlKey || event.me
 /* ============================================================
  * 启动与对外 API
  * ============================================================ */
-function renderPrecomputed(data) {
-  if (!data || data.schemaVersion !== 1 || !data.boards) return false;
-  S.precomputed = data; S.precomputedWindowEnd = data.windowEnd || null;
+function renderPrecomputedSummary(data) {
   const m = data.metrics || {};
   $('#trackedCount').textContent = number(m.tracked);
   $('#newToday').textContent = m.newToday == null ? '—' : number(m.newToday);
   $('#activityCoverage').textContent = m.pushes + '/' + m.tracked + ' 个仓库有已核验的推送时间';
   $('#weeklyStars').textContent = m.weeklyStars == null ? '待获得' : delta(m.weeklyStars);
   $('#growthCoverage').textContent = number(m.weekKnown) + ' / ' + number(m.tracked) + ' 个工程有完整历史' + (m.tracked ? ' · 覆盖 ' + (m.weekKnown / m.tracked * 100).toFixed(1) + '%' : '');
+  $('#growthMetricLabel').textContent = '一周新增 Stars · 截至 ' + cutoffLabel(data.windowEnd);
+  $('#mobileMetricSummary').textContent = compact(m.tracked) + ' 个工程 · 历史覆盖 ' + (m.tracked ? (m.weekKnown / m.tracked * 100).toFixed(1) : '0') + '%';
   $('#lastUpdated').textContent = m.lastUpdated ? timeAgo(m.lastUpdated) + '采样' : '采样时间未记录';
+  $('#footerUpdated').textContent = validDate(m.lastUpdated) ? new Date(m.lastUpdated).toLocaleString('zh-CN', { hour12: false }) : '仅有历史日期，未记录准确时间';
+  $('#sidebarUpdated').textContent = m.lastUpdated ? '最近采样 ' + timeAgo(m.lastUpdated) : '采样时间未记录';
+  $('#sourceLabel').textContent = '已保存的 GitHub 快照';
   markup('#categoryTabs', [{ id: 'all', label: '全部', count: m.tracked ?? 0 }, ...(data.categories || [])].map(c => '<button class="category-tab ' + (c.id === S.category ? 'active' : '') + '" data-category="' + esc(c.id) + '" aria-pressed="' + (c.id === S.category) + '">' + esc(c.label) + ' <span>' + number(c.count) + '</span></button>').join(''));
+}
+function renderPrecomputed(data) {
+  if (!data || data.schemaVersion !== 1 || !data.boards) return false;
+  S.precomputed = data; S.precomputedWindowEnd = data.windowEnd || null;
+  renderPrecomputedSummary(data);
   const surgeConfig = SURGE_BOARDS.find(b => b.days === S.surgeDays) || SURGE_BOARDS[0];
   const surge = (data.boards.surge || []).find(b => b.days === S.surgeDays) || data.boards.surge?.[0];
   if (surge) renderBoard('#surgeBoardTable', '#surgeExpand', surge.projects || [], surgeConfig.field, S.expandedBoards.surge, surgeConfig.limit, empty('正在加载完整数据…'));
@@ -502,18 +538,18 @@ function precomputedIsFresh(data, now = Date.now()) {
   return Number.isFinite(windowEnd) && now - windowEnd <= PRECOMPUTED_MAX_WINDOW_LAG_MS;
 }
 async function applyPrecomputedFirst() {
-  if (typeof fetch !== 'function') return false;
+  if (typeof fetch !== 'function') return null;
   try {
     const response = await fetch('./src/data/precomputed.json', { cache: 'no-cache' });
-    if (!response.ok) return false;
+    if (!response.ok) return null;
     const data = await response.json();
-    if (!precomputedIsFresh(data)) return false;
-    return renderPrecomputed(data);
-  } catch { return false; }
+    if (!precomputedIsFresh(data)) return null;
+    return renderPrecomputed(data) ? data : null;
+  } catch { return null; }
 }
 
-// 精简模式：预计算 + 目录（约 4 MB）即可渲染全部榜单、目录、业务面板；不再下载 45 MB 全量 JSON。
-// 用户点击“刷新数据”时才进入完整模式（现有实时采样与历史合并流程）。
+// 精简模式（静态部署回退）：预计算 + 目录（约 16.7 MB）即可渲染全部榜单、目录、业务面板；
+// 不再下载 45 MB 全量 JSON。用户点击“刷新数据”时才进入完整模式（现有实时采样与历史合并流程）。
 async function loadLiteData() {
   if (typeof fetch !== 'function') return false;
   try {
@@ -532,22 +568,156 @@ async function loadLiteData() {
       fetchedAt: precomputed.fetchedAt, lastUpdated: precomputed.fetchedAt, source: precomputed.source, warning: null,
     };
     S.liteMode = true;
+    S.serverLite = false;
+    S.serverBoards = null; S.serverDirectory = null; S.serverSeq += 1;
     renderAll();
     $('#dataStatus').textContent = '已加载精简数据（榜单 + 目录）；点击"刷新数据"获取完整样本与实时刷新。';
     return true;
   } catch { return false; }
 }
 
-window.githubPulse = { getSnapshot: () => S.snapshot, refresh, setToken };
-try {
-  await applyPrecomputedFirst();
+/* ============================================================
+ * 服务端精简模式（/api/boards + /api/directory）
+ * ============================================================ */
+// 本地 API 可用时不下载 directory.json：榜单/业务由 /api/boards 现算，目录只按页取 /api/directory，
+// 浏览器不保存全量 projects。分页、搜索与领域筛选都改为重新请求接口。
+const SERVER_LITE_STATUS = '已加载服务端精简数据（榜单 + 目录 API）；点击"刷新数据"获取完整样本与实时刷新。';
+function filterQuery() {
+  // 手写查询串而不是 URLSearchParams：精简模式的启动流程也要在无 Web API 的测试环境中可运行。
+  return `category=${encodeURIComponent(S.category)}&query=${encodeURIComponent($('#searchInput').value.trim())}`;
+}
+const directoryUrl = (page) => `./api/directory?page=${page}&pageSize=${PAGE_SIZE}&${filterQuery()}`;
+const boardsUrl = () => `./api/boards?${filterQuery()}`;
+async function fetchApiJson(url) {
+  try {
+    const response = await fetch(url, { cache: 'no-cache' });
+    if (!response.ok) return null;
+    return await response.json();
+  } catch { return null; }
+}
+function usableDirectoryPage(data) {
+  return Boolean(data) && data.schemaVersion === 1 && Array.isArray(data.projects)
+    && Number.isSafeInteger(data.total) && Number.isSafeInteger(data.page) && Number.isSafeInteger(data.pageSize)
+    && Number.isSafeInteger(data.pages) && data.page >= 1 && data.pageSize >= 1 && data.pages >= 1;
+}
+function usableBoards(data) {
+  return Boolean(data) && data.schemaVersion === 1 && Array.isArray(data.surgeBoards)
+    && Array.isArray(data.newGrowthBoards) && Array.isArray(data.yearlyTop30)
+    && Array.isArray(data.opportunity) && Array.isArray(data.business);
+}
+async function loadServerLite(precomputed) {
+  if (typeof fetch !== 'function' || !precomputed || !precomputedIsFresh(precomputed)) return false;
+  const [directory, boards] = await Promise.all([fetchApiJson(directoryUrl(1)), fetchApiJson(boardsUrl())]);
+  if (!usableDirectoryPage(directory) || !usableBoards(boards)) return false;
+  if (!precomputedIsFresh({ generatedAt: directory.generatedAt, windowEnd: directory.windowEnd })) return false;
+  S.precomputed = precomputed;
+  S.precomputedWindowEnd = precomputed.windowEnd || null;
+  S.activityCache = emptyStarActivity();
+  S.snapshot = null;
+  S.serverLite = true;
   S.liteMode = false;
-  if (!(await loadLiteData())) {
+  S.serverBoards = boards;
+  S.serverDirectory = directory;
+  S.browsePage = directory.page;
+  S.serverSeq += 1;
+  renderServerLite();
+  return true;
+}
+// 接口已按页面同一套规则排序并裁掉 rank；行号仍由 row(index) 现算。
+function renderServerRankings() {
+  const boards = S.serverBoards || {};
+  const surgeConfig = SURGE_BOARDS.find(b => b.days === S.surgeDays) || SURGE_BOARDS[0];
+  const surge = (boards.surgeBoards || []).find(b => b.days === S.surgeDays) || boards.surgeBoards?.[0];
+  if (surge) renderSurgeBoard(surge, surgeConfig, empty('当前筛选下还没有历史完整的工程。', '暂无历史完整的工程'));
+  const newConfig = NEW_GROWTH_BOARDS.find(b => b.days === S.newDays) || NEW_GROWTH_BOARDS[1];
+  const board = (boards.newGrowthBoards || []).find(b => b.days === S.newDays) || boards.newGrowthBoards?.[0];
+  if (board) renderNewBoard(board, newConfig, empty('当前筛选下还没有历史完整的新建工程。', '暂无匹配的新建工程'));
+}
+function renderServerDirectory() {
+  const directory = S.serverDirectory;
+  if (!directory) return;
+  const browse = directory.projects || [];
+  S.browsePage = directory.page;
+  const offset = (directory.page - 1) * directory.pageSize;
+  markup('#repositoryTable', browse.map((p, i) => row(p, offset + i, 'weekAdded')).join('') || empty('没有符合筛选条件的已收录工程。'));
+  $('#browseCount').textContent = directory.total ? `${offset + 1}–${offset + browse.length} / ${number(directory.total)} 个` : '0 个工程';
+  $('#pageStatus').textContent = `第 ${directory.page} / ${directory.pages} 页`;
+  $('#previousPage').disabled = directory.page <= 1;
+  $('#loadMore').disabled = directory.page >= directory.pages;
+  $('#loadMore').hidden = directory.pages <= 1;
+  $('#previousPage').hidden = directory.pages <= 1;
+}
+function renderServerBusiness() {
+  for (const panel of S.serverBoards?.business || []) {
+    if (BUSINESS_PANELS[panel.id]) renderBusinessPanel(panel.id, panel);
+  }
+}
+function renderServerLite() {
+  if (!S.precomputed || !S.serverBoards || !S.serverDirectory) return;
+  // 保留已展开的详情行，接口到达后重绘不丢失。
+  $$('.repo-extra[open]').forEach(details => S.openRowDetails.add(details.dataset.key));
+  renderPrecomputedSummary(S.precomputed);
+  renderServerRankings();
+  if (S.serverBoards.yearlyTop30) renderYearly([], S.serverBoards.yearlyTop30);
+  markup('#opportunityTable', (S.serverBoards.opportunity || []).slice(0, 10).map((p, i) => row(p, i, 'opportunityScore', 'opportunity')).join('') || empty('研究评分所需的增长或活跃度数据不足，暂不排名。', '等待完整研究数据'));
+  renderServerBusiness();
+  renderServerDirectory();
+  $('#historyStatus').textContent = '服务端精简模式使用已保存的官方历史；点击"刷新数据"重新获取。';
+  $('#dataStatus').textContent = SERVER_LITE_STATUS;
+  $('#dataStatus').classList.remove('has-warning');
+  $('#provenanceDetails').classList.remove('has-warning');
+  $('#provenanceSummary').textContent = '数据范围与统计口径';
+}
+// 筛选变化（搜索/领域）只重新取当前页目录与榜单，不重新下载整份数据。
+async function loadServerView({ boards = false } = {}) {
+  if (!S.serverLite) return false;
+  const seq = ++S.serverSeq;
+  const [directory, nextBoards] = await Promise.all([
+    fetchApiJson(directoryUrl(S.browsePage)),
+    boards ? fetchApiJson(boardsUrl()) : null,
+  ]);
+  if (seq !== S.serverSeq || !S.serverLite) return false;
+  const directoryOk = usableDirectoryPage(directory);
+  const boardsOk = boards && usableBoards(nextBoards);
+  if (!directoryOk && !boardsOk) { $('#pageStatus').textContent = '服务端接口暂不可用，保留当前页。'; return false; }
+  if (directoryOk) { S.serverDirectory = directory; S.browsePage = directory.page; }
+  if (boardsOk) S.serverBoards = nextBoards;
+  renderServerLite();
+  return true;
+}
+async function changeServerPage(direction) {
+  const target = S.browsePage + direction;
+  if (target < 1) return;
+  const seq = ++S.serverSeq;
+  const directory = await fetchApiJson(directoryUrl(target));
+  if (seq !== S.serverSeq || !S.serverLite) return;
+  if (!usableDirectoryPage(directory)) { $('#pageStatus').textContent = '服务端接口暂不可用，保留当前页。'; return; }
+  S.serverDirectory = directory;
+  S.browsePage = directory.page;
+  renderServerDirectory();
+  $('#directory').scrollIntoView?.({ block: 'start' });
+  $('#directory').focus({ preventScroll: true });
+}
+// 事件入口：服务端精简模式请求接口，其余模式沿用本地快照重绘。
+async function refreshView({ boards = false } = {}) {
+  if (S.serverLite) return loadServerView({ boards });
+  renderAll();
+}
+function renderView() {
+  if (S.serverLite) renderServerLite(); else renderAll();
+}
+
+window.githubPulse = { getSnapshot: () => S.snapshot, getMode: () => S.serverLite ? 'server-lite' : S.liteMode ? 'lite' : 'full', refresh, setToken };
+try {
+  const precomputed = await applyPrecomputedFirst();
+  S.liteMode = false;
+  // 有本地 API 时优先服务端精简模式；否则回退目录文件精简模式；再失败才全量加载。
+  if (!(await loadServerLite(precomputed)) && !(await loadLiteData())) {
     S.snapshot = await loadDashboardData(); S.precomputedWindowEnd = null; renderAll();
   }
   // 快照就绪后再定位深链接，避免占位内容被榜单撑开后锚点偏移。
   alignInitialNavigation();
 } catch (error) { S.warning = `快照加载失败：${error.message}`; }
-if (!S.liteMode) refresh({ silent: true });
-setInterval(() => { if (!document.hidden) { if (S.liteMode) loadLiteData(); else refresh({ silent: true }); } }, 30 * 60000);
+if (!S.liteMode && !S.serverLite) refresh({ silent: true });
+setInterval(() => { if (!document.hidden) { if (S.serverLite) loadServerView({ boards: true }); else if (S.liteMode) loadLiteData(); else refresh({ silent: true }); } }, 30 * 60000);
 setInterval(() => { if (S.snapshot && !S.busy) renderAll(); }, 60000);

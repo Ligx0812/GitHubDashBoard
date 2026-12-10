@@ -57,15 +57,16 @@ function notModified(request, etag, mtimeMs) {
 }
 
 let directoryCache = null;
-async function loadDirectory() {
+async function loadDirectoryEntry() {
   const path = resolve(root, 'src/data/directory.json');
   const info = await stat(path);
-  if (directoryCache && directoryCache.mtimeMs === info.mtimeMs) return directoryCache.value;
+  if (directoryCache && directoryCache.mtimeMs === info.mtimeMs) return directoryCache;
   const value = JSON.parse(await readFile(path, 'utf8'));
   if (!Array.isArray(value.projects)) throw new Error('directory.json 结构无效');
   directoryCache = { mtimeMs: info.mtimeMs, value };
-  return value;
+  return directoryCache;
 }
+async function loadDirectory() { return (await loadDirectoryEntry()).value; }
 function orderDirectory(projects) {
   const end = growthWindowEnd({ projects });
   const growth = project => end && project.activityWindowEnd === end && Number.isFinite(project.weekAdded) ? project.weekAdded : -1;
@@ -108,6 +109,92 @@ async function serveDirectoryApi(request, response, url) {
   }
 }
 
+// 榜单接口：用与页面完全相同的装配/筛选函数从 directory.json 现算，
+// 精简模式因此只需要预计算 + 本接口 + /api/directory，不再下载 16.7 MB 目录文件。
+const boardCache = new Map();
+const BOARD_CACHE_LIMIT = 8;
+// 与页面 directoryProjects / precompute sortDirectory 一致：共同截止日的周新增优先，其余按 Stars。
+function sortDirectory(projects, windowEnd) {
+  const growth = project => windowEnd && project.activityWindowEnd === windowEnd && Number.isFinite(project.weekAdded) ? project.weekAdded : -1;
+  const stars = project => Number.isFinite(project.stars) ? project.stars : -1;
+  return projects.slice().sort((a, b) => growth(b) - growth(a) || stars(b) - stars(a) || a.fullName.localeCompare(b.fullName));
+}
+// select* 会附上 rank；页面用行号渲染，这里保持与 precomputed.json 相同的裁剪字段。
+function stripRank(projects) {
+  return projects.map(({ rank, ...project }) => project);
+}
+async function buildBoardsPayload(directory, { category, query, now }) {
+  const { NEW_GROWTH_BOARDS, SURGE_BOARDS, growthWindowEnd, projectMatches, selectNewProjectGrowth, selectSurgeProjects, selectYearlyTop30 } = await import('../src/data/github-data.js');
+  const { BUSINESS_VERTICALS, businessMaintenanceLabel, businessWindowLabel, selectBusinessProjects } = await import('../src/data/business-verticals.js');
+  const snapshot = { projects: directory.projects, now };
+  const windowEnd = directory.windowEnd || growthWindowEnd(snapshot) || null;
+  const options = { category, query, windowEnd };
+  const surgeBoards = SURGE_BOARDS.map(board => {
+    const view = selectSurgeProjects(snapshot, { ...board, ...options });
+    return { ...view, projects: stripRank(view.projects) };
+  });
+  const newGrowthBoards = NEW_GROWTH_BOARDS.map(board => {
+    const view = selectNewProjectGrowth(snapshot, { ...board, ...options });
+    return { ...view, projects: stripRank(view.projects) };
+  });
+  const yearlyTop30 = selectYearlyTop30(snapshot, { category, query })
+    .map(group => ({ ...group, projects: stripRank(group.projects) }));
+  // 与 app.js 的 sorted(list, 'opportunityScore', 10) 一致：先按领域/搜索过滤，再取前十。
+  const opportunity = directory.projects
+    .filter(project => project.availability === 'available' && projectMatches(project, { category, query }) && Number.isFinite(project.opportunityScore))
+    .sort((a, b) => b.opportunityScore - a.opportunityScore
+      || (Number.isFinite(b.stars) ? b.stars : -1) - (Number.isFinite(a.stars) ? a.stars : -1)
+      || a.fullName.localeCompare(b.fullName))
+    .slice(0, 10);
+  // 业务面板与页面一致：忽略领域筛选，只看搜索词；count 为未过滤总数。
+  const business = BUSINESS_VERTICALS.map(vertical => {
+    const all = selectBusinessProjects(directory.projects, { business: vertical.id, now });
+    const list = query ? selectBusinessProjects(directory.projects, { business: vertical.id, query, now }) : all;
+    return {
+      id: vertical.id,
+      label: vertical.label,
+      windowLabel: businessWindowLabel(now, vertical.windowYears),
+      maintenanceLabel: businessMaintenanceLabel(now, vertical.maintenanceYears),
+      count: all.length,
+      filteredCount: list.length,
+      projects: sortDirectory(list, windowEnd),
+    };
+  });
+  return { schemaVersion: 1, generatedAt: directory.generatedAt || null, windowEnd, surgeBoards, newGrowthBoards, yearlyTop30, opportunity, business };
+}
+async function serveBoardsApi(request, response, url) {
+  try {
+    const category = url.searchParams.get('category') || 'all';
+    const query = url.searchParams.get('query') || '';
+    // 只接受页面实际使用的筛选值；未知领域或超长搜索词直接 400，避免无意义的全量扫描。
+    const { CATEGORY_META } = await import('../src/data/github-data.js');
+    const validCategory = category === 'all' || CATEGORY_META.some(meta => meta.id === category);
+    if (!validCategory || query.length > 200) {
+      response.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return response.end(JSON.stringify({ error: 'category 无效或 query 超过 200 字符' }));
+    }
+    const entry = await loadDirectoryEntry();
+    const now = Date.now();
+    // 工作副本更新（mtime 变化）或跨天后重新计算；同一筛选的重复请求直接复用。
+    const cacheKey = `${entry.mtimeMs}:${new Date(now).toISOString().slice(0, 10)}:${category}:${query}`;
+    let payload = boardCache.get(cacheKey);
+    if (!payload) {
+      payload = await buildBoardsPayload(entry.value, { category, query, now });
+      if (boardCache.size >= BOARD_CACHE_LIMIT) boardCache.delete(boardCache.keys().next().value);
+      boardCache.set(cacheKey, payload);
+    }
+    response.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+    });
+    response.end(JSON.stringify(payload));
+  } catch (error) {
+    const status = error.code === 'ENOENT' ? 404 : 500;
+    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    response.end(JSON.stringify({ error: error.message }));
+  }
+}
+
 let collecting = false;
 const collectionInterval = 2 * 60 * 60 * 1000;
 async function collectIfDue() {
@@ -130,6 +217,7 @@ const server = createServer(async (request, response) => {
     if (!['GET', 'HEAD'].includes(request.method)) { response.writeHead(405); return response.end(); }
     const requestUrl = new URL(request.url, 'http://localhost');
     if (requestUrl.pathname === '/api/directory') return serveDirectoryApi(request, response, requestUrl);
+    if (requestUrl.pathname === '/api/boards') return serveBoardsApi(request, response, requestUrl);
     const name = decodeURIComponent(requestUrl.pathname).replace(/^\/+/, '') || 'index.html';
     const path = resolve(root, name);
     if (!path.startsWith(root + sep) || !publicFiles.has(name)) { response.writeHead(404); return response.end('Not found'); }
