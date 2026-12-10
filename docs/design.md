@@ -89,11 +89,13 @@ flowchart LR
 | `scripts/manifest.mjs` | 数据清单（三个 JSON 的字节数与 sha256）的生成、写入与逐文件核对；`npm run manifest` 入口 | FR15 |
 | `src/data/precompute.mjs` | 复用浏览器装配函数的首屏预计算（榜单、指标、分类、业务观察） | FR01、FR05、FR09、FR17 |
 | `scripts/precompute.mjs` | `npm run precompute` 命令入口 | FR15 |
-| `scripts/browser-check.mjs` | 零依赖真实浏览器验收（首屏、精简目录、回退） | FR01、FR05 |
+| `scripts/browser-check.mjs` | 零依赖真实浏览器验收（预计算首屏、服务端精简目录、回退；默认自动选择空闲端口，CI 下补充无沙箱参数） | FR01、FR05 |
+| `scripts/ci-fixtures.mjs` | CI 干净检出上的确定性 fixture 数据集（8 个样例工程、本地历史、官方周历史），并调用真实预计算生成 `precomputed.json` / `directory.json`；拒绝覆盖超过 1 MB 的真实快照 | FR15、NFR03 |
 | `scripts/status.mjs` | 运行状态汇总与 `src/data/status.json` | FR15、FR16 |
 | `scripts/serve.mjs` 的 `/api/directory` | 目录分页 API（服务端排序/筛选，供精简模式按页取数） | FR11 |
 | `start-dashboard.cmd`、`scripts/start-dashboard.ps1` | Windows 后台启动、服务复用与浏览器打开 | FR15 |
 | `.github/workflows/sync-data.yml` | 定时采集、artifact 保存及数据提交 | FR15 |
+| `.github/workflows/e2e.yml` | 干净检出上的确定性 fixture + 真实无头 Chrome 端到端验收（ubuntu-latest） | FR01、FR05、NFR03 |
 | `help.html` | 数据范围与使用说明 | FR16 |
 
 ## 数据模型
@@ -186,7 +188,7 @@ status:
 - 同一份装配函数保证预计算与页面现算结果一致；测试逐项对比榜单、指标、分类、业务计数与裁剪后的字段值。
 - 页面启动时优先读取该文件渲染首屏，全量数据到达后替换；缺失或失败时静默回退原有流程；本地静态服务按白名单提供该文件（`src/data/precomputed.json`），未生成时返回 404，页面不受影响。
 - 真实样本上约 552 KB（gzip 后更小），生成约 2.5 秒；不含完整目录，筛选后的目录与搜索仍需全量数据，切换方案见后续阶段。
-- 页面只使用新鲜度合格的预计算（生成不超过 6 小时、统计日界不超过 2 天），过期时跳过并等待全量数据；本机八轮任务在采集结束自动重建。真实浏览器验收用 `npm run browser:check`（无头 Chrome + CDP，零依赖）。
+- 页面只使用新鲜度合格的预计算（生成不超过 6 小时、统计日界不超过 2 天），过期时跳过并等待全量数据；本机八轮任务在采集结束自动重建。真实浏览器验收用 `npm run browser:check`（无头 Chrome + CDP，零依赖）；`.github/workflows/e2e.yml` 在 ubuntu-latest 的干净检出上先用 `node scripts/ci-fixtures.mjs` 生成确定性 fixture 数据与真实预计算产物，再运行同一验收并上传 `.scratch/browser-check` 的报告与截图。fixture 生成器只面向 CI：既有快照超过 1 MB 时必须显式 `--force`，`--root <目录>` 可写入临时副本。
 - 精简模式：`directory.json` 携带全部可用工程与派生的 `weekAdded`/`activityWindowEnd` 等字段，页面据此完成筛选、搜索、分页与榜单计算，**正常加载不再请求 45 MB 全量 JSON**；手动“刷新数据”或文件缺失时才回退完整模式。30 分钟自动刷新在精简模式下只重取这两份小文件。
 
 ## 核心计算设计
@@ -359,8 +361,9 @@ Token 仅附加到 GitHub 请求头，浏览器保存在 `sessionStorage`，不�
 | `tests/db-primary.test.mjs` | 真实入口 + 假 fetch：空库冷启动、数据库非空时优先读取、双写后 JSON/数据库/清单一致、artifact 校验通过（Node 22.13+） |
 | `tests/serve-http.test.mjs` | 白名单服务 200/304、ETag/Last-Modified、gzip、405 与隐藏路径 |
 | `tests/precompute.test.mjs` | 预计算与浏览器装配结果一致、字段白名单、业务计数、CLI 与数据库数据源 |
+| `tests/ci-fixtures.test.mjs` | CI fixture 数据集结构与官方周历史、预计算/目录非空榜单、同一 `now` 逐字节幂等、超过 1 MB 的真实快照保护与 CLI |
 
-自动化验证之外还需完成实际浏览器布局与键盘操作、本地文件白名单及启动脚本、真实接口权限、Actions 和静态部署更新链路的环境验收。
+自动化验证之外还需完成实际浏览器布局与键盘操作、本地文件白名单及启动脚本、真实接口权限、Actions 和静态部署更新链路的环境验收。干净检出上的无头 Chrome 端到端流程由 `.github/workflows/e2e.yml` 覆盖，本地视觉与交互仍以人工验收为准。
 
 下一阶段完善数据发布版本一致性与真实环境可观测状态，再根据目标规模决定存储与页面性能优化。产品优先级和待明确事项统一维护于[需求说明](requirements.md)。
 

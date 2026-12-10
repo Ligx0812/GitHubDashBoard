@@ -120,9 +120,13 @@ npm run sync -- --dry --limit 5 --budget 10
 
 ```bash
 npm test
+# CI / 干净检出专用：生成确定性的 fixture 数据（不访问 GitHub API）
+node scripts/ci-fixtures.mjs
+# 真实无头 Chrome 验收（默认自动选择空闲端口，需要本机 Chrome/Edge/Chromium）
+npm run browser:check
 ```
 
-CI 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 24 上运行同一套测试；测试不需要安装任何依赖。真实浏览器验收不进 CI，按需运行 `npm run browser:check`（需要本机 Chrome/Edge）。SQLite 主存储与按数据集写入的测试需要 Node 22.13+，旧版本上自动跳过，其余测试不受影响；清单、artifact 校验与采集器双写测试不依赖数据库版本。
+`npm test` 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 24 上运行，测试不需要安装任何依赖。真实浏览器验收由 `.github/workflows/e2e.yml` 在 ubuntu-latest 的干净检出上执行：`node scripts/ci-fixtures.mjs` 先写出确定性的 8 个样例工程、本地 Star 历史与官方周历史，再调用真实的 `src/data/precompute.mjs` 生成 `precomputed.json` 与 `directory.json`（所有日期相对同一个 `now`，同一输入的产物逐字节一致），随后 `npm run browser:check` 使用 runner 自带的 Chrome 检查预计算首屏、服务端精简目录与回退加载，并把 `.scratch/browser-check` 的报告与截图作为 artifact 上传。fixture 生成器只用于 CI：既有快照超过 1 MB 时必须显式加 `--force`，`--root <目录>` 可写入临时副本。平时仍可在本机直接运行 `npm run browser:check`。SQLite 主存储与按数据集写入的测试需要 Node 22.13+，旧版本上自动跳过，其余测试不受影响；清单、artifact 校验与采集器双写测试不依赖数据库版本。
 
 回归测试覆盖精确 UTC 基线、同日/跨日、负净增、缺失字段、加权分类与版本迁移、分类排序、Top10/Top30、真实曲线、API 分页/限额/失败、公开性、续跑和原子保存。
 
@@ -145,7 +149,9 @@ CI 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 
 - `src/data/precompute.mjs`、`scripts/precompute.mjs`：首屏预计算，把采集数据装配成只含榜单、指标、分类与业务观察的紧凑文件 `src/data/precomputed.json`，以及供精简模式使用的 `src/data/directory.json`（可用工程 + 派生字段）；`npm run precompute` 生成。
 - `serve.mjs` 另提供只读目录分页 API `GET /api/directory?page=&pageSize=&category=&query=`（与页面同一套排序/筛选，供精简模式按页取数）。
 - `scripts/status.mjs`：运行状态汇总（采集时间、覆盖率、预计算/目录年龄与体积、调度任务、健康原因）；`npm run status` 打印，`npm run status -- --write` 写入 `src/data/status.json`（本机八轮任务采集后自动刷新，本地服务按白名单提供）。
-- `scripts/browser-check.mjs`：零依赖真实浏览器验收（启动本地服务与无头 Chrome，用 CDP 检查首屏/替换/回退），`npm run browser:check`。
+- `scripts/browser-check.mjs`：零依赖真实浏览器验收（启动本地服务与无头 Chrome，用 CDP 检查首屏、服务端精简与回退），`npm run browser:check`；默认自动选择空闲端口，`--port` / `--debug-port` 可显式指定，CI 下自动补充无沙箱参数。
+- `scripts/ci-fixtures.mjs`：CI 专用 fixture 生成器。在干净检出上写出确定性的 `github-snapshot.json` / `star-history.json` / `star-activity.json`，再调用真实预计算生成 `precomputed.json` / `directory.json`；拒绝覆盖超过 1 MB 的真实快照（除非显式 `--force`），支持 `--root <目录>` 写入临时副本，并输出 JSON 摘要。
+- `.github/workflows/e2e.yml`：在 ubuntu-latest 上运行上述 fixture 生成与 `npm run browser:check`，把 `.scratch/browser-check` 的报告和截图保存为 artifact（保留 7 天）。
 - `DATA_SOURCE_AUDIT.md`：修复前的审计记录；当前行为以本 README 和实现为准。
 
 任务配置集中在 `scripts/sync-task-config.psd1`。安装器将新版任务放入专用目录，停用根目录旧任务，入口要求 `-ScheduleRevision v2`。旧任务或旧 XML 即使被重新启用，也会被入口拦截，并写入 `.scratch/scheduled-sync/retired-entry.jsonl`。新版健康检查还要求时段完全匹配、S4U 登录方式和正确入口标识；`-InteractiveOnly` 仅用于明确不需要注销运行的环境。

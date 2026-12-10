@@ -1,0 +1,46 @@
+name: e2e
+
+# 真实浏览器端到端验收：干净检出上没有采集数据（三个 JSON 已 gitignore），
+# 这里先生成确定性的 CI fixture 与真实的预计算产物，再跑无头 Chrome 验收。
+# 不访问 GitHub API，不需要 Token；运行时只需 Node 与 runner 自带的 Chrome。
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: 确认无头 Chrome 可用
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            /usr/bin/google-chrome --version
+          elif [ -x /usr/bin/chromium-browser ]; then
+            echo "CHROME_PATH=/usr/bin/chromium-browser" >> "$GITHUB_ENV"
+          elif [ -x /usr/bin/chromium ]; then
+            echo "CHROME_PATH=/usr/bin/chromium" >> "$GITHUB_ENV"
+          else
+            echo "runner 上没有 Chrome/Chromium；真实浏览器验收无法运行" >&2
+            exit 1
+          fi
+      - name: 生成 CI fixture 数据并构建预计算
+        run: node scripts/ci-fixtures.mjs
+      - name: 真实浏览器验收
+        run: npm run browser:check
+      - name: 上传浏览器验收报告与截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-check-report
+          if-no-files-found: ignore
+          path: .scratch/browser-check
+          retention-days: 7
