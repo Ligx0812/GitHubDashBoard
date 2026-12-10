@@ -589,6 +589,26 @@ export function atomicWriteJson(path, value) {
   }
 }
 
+// 可选 SQLite 镜像：GITHUB_PULSE_STORE=sqlite 时，每轮采集结束把三个 JSON 导入
+// src/data/pulse.db 并逐字节校验；浏览器、静态服务和 Actions artifact 仍只读 JSON。
+// 数据库损坏或与 JSON 不一致时只告警并把退出码置 1，不阻塞本轮采集结果。
+async function mirrorStoreIfEnabled() {
+  if (process.env.GITHUB_PULSE_STORE !== 'sqlite') return null;
+  try {
+    const { mirrorJsonToStore } = await import('../src/data/pulse-store.mjs');
+    const result = await mirrorJsonToStore({ root: ROOT });
+    console.log(JSON.stringify({ stage: 'store-mirror', verified: result.verification.ok, ...result.imported }));
+    if (!result.verification.ok) {
+      console.warn('! SQLite mirror does not match the JSON files; run `npm run store:verify`.');
+      process.exitCode = 1;
+    }
+    return result;
+  } catch (error) {
+    console.warn(`! SQLite mirror skipped: ${error.message}`);
+    return null;
+  }
+}
+
 const ownedLocks = new Map();
 function processIsAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return true; // 无法证实已退出时保持互斥。
@@ -747,7 +767,7 @@ export async function runSync(options) {
   if (!options.dry) atomicWriteJson(activityPath, activity);
   console.log(`Official star history: ${activityRequests} requests; ${activity.status.message || 'cache ready'}`);
   if (options.historyOnly) {
-    if (!options.dry) { atomicWriteJson(historyPath, history); atomicWriteJson(snapshotPath, snapshot); }
+    if (!options.dry) { atomicWriteJson(historyPath, history); atomicWriteJson(snapshotPath, snapshot); await mirrorStoreIfEnabled(); }
     return { requests: activityRequests, exitCode: activity.status.failures && !activity.status.updated ? 1 : 0 };
   }
   const outcome = await syncData({ ...options, seedRepositories: options.businessSeeds ? BUSINESS_SEED_REPOSITORIES : [], maxRuntimeMs: remaining(options.maxRuntimeMs ?? 20 * 60_000), budget: Math.max(0, options.budget - activityRequests), snapshot, history, token, activity,
@@ -801,6 +821,7 @@ export async function runSync(options) {
   // retryAfter 都要算，协调器据此决定后续阶段是否还要发请求。
   const retryAfter = [outcome.snapshot.sync.retryAfter, activity.status?.retryAfter]
     .filter(value => Number.isFinite(Date.parse(value))).sort().at(-1) || null;
+  if (!options.dry) await mirrorStoreIfEnabled();
   return { requests: activityRequests + outcome.snapshot.sync.requests + probeRequests, exitCode: outcome.exitCode, result: outcome.snapshot.sync.result,
     unavailable: outcome.snapshot.sync.unavailable, failures: outcome.snapshot.sync.failures, retryAfter };
 }

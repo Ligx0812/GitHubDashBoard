@@ -17,3 +17,8 @@ src/data/star-history.json
 src/data/star-activity.json
 src/data/*.bak
 
+# SQLite working copy of the same data; rebuildable from the JSON files
+src/data/pulse.db
+src/data/pulse.db-wal
+src/data/pulse.db-shm
+
