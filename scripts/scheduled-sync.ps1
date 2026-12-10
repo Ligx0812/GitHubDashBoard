@@ -57,6 +57,17 @@ $stamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
 $prefix = if ($RecoveryWatch) { "$stamp-watch" } else { $stamp }
 $outputLog = Join-Path $logDirectory "$prefix.log"
 $errorLog = Join-Path $logDirectory "$prefix-error.log"
+function Update-TaskRegistration {
+    param([string]$Directory)
+    $checkScript = Join-Path $PSScriptRoot 'check-sync-task.ps1'
+    if (-not (Test-Path -LiteralPath $checkScript)) { return }
+    try {
+        $null = & $checkScript -WriteRegistration
+    } catch {
+        $message = '{0} task-registration refresh failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message
+        Add-Content -LiteralPath (Join-Path $Directory 'task-registration-error.log') -Value $message -Encoding UTF8
+    }
+}
 $quotedArgs = @('"' + $collectorArgs[0] + '"') + $collectorArgs[1..($collectorArgs.Length - 1)]
 $child = Start-Process -FilePath $nodePath -ArgumentList $quotedArgs -WorkingDirectory $projectRoot -WindowStyle Hidden -RedirectStandardOutput $outputLog -RedirectStandardError $errorLog -PassThru
 try {
@@ -64,7 +75,9 @@ try {
     $child.WaitForExit()
     $child.Refresh()
     if ($null -eq $child.ExitCode) { throw '无法读取采集器退出状态' }
-    exit $child.ExitCode
+    $exitCode = $child.ExitCode
+    Update-TaskRegistration -Directory $logDirectory
+    exit $exitCode
 } finally {
     if (-not $child.HasExited) { Stop-Process -Id $child.Id }
 }

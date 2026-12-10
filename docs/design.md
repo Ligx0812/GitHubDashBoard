@@ -325,7 +325,7 @@ Token 仅附加到 GitHub 请求头，浏览器保存在 `sessionStorage`，不�
 
 完成轮次的阶段请求数、补齐数量及前后覆盖写入 `.scratch/scheduled-sync/coverage.jsonl`；每次任务的标准输出、错误输出仍分别保存。当前缓存已完整覆盖时，历史补齐可零请求结束。覆盖率受真实接口可用性约束，404 冷却项明确保留在待补数量内。
 
-实际启动还受 `.scratch/scheduled-sync/last-start.json` 的 60 分钟间隔保护，检查与写入均在采集锁内进行。开机补触发、延迟触发或手动重复启动若过近，将零请求结束并在覆盖日志标记 `minimum-interval`。安装器导出并校验每日触发器（`DaysInterval=1`、无 `EndBoundary` 和 `DeleteExpiredTaskAfter`），保存任务定义及登记信息；任务是否存在可由 `check-sync-task.ps1` 快速复核。
+实际启动还受 `.scratch/scheduled-sync/last-start.json` 的 60 分钟间隔保护，检查与写入均在采集锁内进行。开机补触发、延迟触发或手动重复启动若过近，将零请求结束并在覆盖日志标记 `minimum-interval`。安装器导出并校验每日触发器（`DaysInterval=1`、无 `EndBoundary` 和 `DeleteExpiredTaskAfter`），保存任务定义及登记信息；每次实际任务运行结束自动调用 `check-sync-task.ps1 -WriteRegistration` 刷新 `LastRun` / `NextRun`，避免登记只在安装时更新。任务是否存在可由 `check-sync-task.ps1` 快速复核。
 
 新版唯一任务为 `\GitHubPulse\GitHub Pulse 每日同步 v2`；共享配置位于 `sync-task-config.psd1`。旧根任务只停用并备份，旧定义缺少 `-ScheduleRevision v2` 时禁止采集。健康检查同时检查任务路径、完整时段、S4U 和入口标识，避免只验证每日间隔却漏掉登录方式或动作被替换。网页服务默认不采集；显式自动采集也经共享协调器。旧进程随后调用 CLI 时由 v2 登记文件拦截，不需要强制终止正在采集的进程。
 

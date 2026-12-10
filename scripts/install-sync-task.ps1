@@ -26,8 +26,7 @@ New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 $definition = Export-ScheduledTask -InputObject $task
 $definition | Set-Content -LiteralPath (Join-Path $logDirectory 'task-definition.xml') -Encoding UTF8
 Export-ScheduledTask -InputObject $watchTask | Set-Content -LiteralPath (Join-Path $logDirectory 'watchdog-definition.xml') -Encoding UTF8
-$health = & (Join-Path $PSScriptRoot 'check-sync-task.ps1') -AllowInteractive:$InteractiveOnly
-$health | Set-Content -LiteralPath (Join-Path $logDirectory 'task-registration.json') -Encoding UTF8
+$health = & (Join-Path $PSScriptRoot 'check-sync-task.ps1') -AllowInteractive:$InteractiveOnly -WriteRegistration
 $legacy = Get-ScheduledTask -TaskName $config.LegacyName -TaskPath '\' -ErrorAction SilentlyContinue
 if ($legacy) {
     $backup = Join-Path $logDirectory 'task-definition-legacy-before-migration.xml'

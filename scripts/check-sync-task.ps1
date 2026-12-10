@@ -1,4 +1,4 @@
-param([switch]$AllowInteractive, [switch]$RequireCoverage)
+﻿param([switch]$AllowInteractive, [switch]$RequireCoverage, [switch]$WriteRegistration)
 
 $ErrorActionPreference = 'Stop'
 $config = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'sync-task-config.psd1')
@@ -59,7 +59,7 @@ if ($RequireCoverage -and -not $daily -and (-not $coverage -or -not $coverage.Co
     ($coverageDate -ne $todayUtc))) { throw '当期历史未确认补齐，请检查latest-status.json和coverage.jsonl' }
 if ($RequireCoverage -and $daily -and (-not $daily.complete -or
     ($dailyDate -ne $todayUtc))) { throw '每日验收未通过，请检查daily-state.json' }
-[PSCustomObject]@{
+$registration = [PSCustomObject]@{
     CheckedAt = (Get-Date).ToString('o')
     Name = $task.TaskName
     Path = $task.TaskPath
@@ -82,4 +82,19 @@ if ($RequireCoverage -and $daily -and (-not $daily.complete -or
     Watchdog = [PSCustomObject]@{Name=$watch.TaskName;State=[string]$watch.State;LogonType=[string]$watch.Principal.LogonType;
         IntervalMinutes=$config.RecoveryIntervalMinutes;LastRun=$watchInfo.LastRunTime.ToString('o');
         LastResult=$watchInfo.LastTaskResult;NextRun=$watchInfo.NextRunTime.ToString('o')}
-} | ConvertTo-Json -Compress
+}
+$json = $registration | ConvertTo-Json -Compress
+if ($WriteRegistration) {
+    $registrationPath = Join-Path (Split-Path -Parent $PSScriptRoot) '.scratch/scheduled-sync/task-registration.json'
+    $registrationDirectory = Split-Path -Parent $registrationPath
+    New-Item -ItemType Directory -Path $registrationDirectory -Force | Out-Null
+    $tempPath = Join-Path $registrationDirectory ('task-registration.json.tmp-' + [guid]::NewGuid().ToString('N'))
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    try {
+        [System.IO.File]::WriteAllText($tempPath, $json, $utf8)
+        Move-Item -LiteralPath $tempPath -Destination $registrationPath -Force
+    } finally {
+        if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force }
+    }
+}
+$json
