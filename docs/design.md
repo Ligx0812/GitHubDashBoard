@@ -89,6 +89,7 @@ flowchart LR
 | `src/data/precompute.mjs` | 复用浏览器装配函数的首屏预计算（榜单、指标、分类、业务观察） | FR01、FR05、FR09、FR17 |
 | `scripts/precompute.mjs` | `npm run precompute` 命令入口 | FR15 |
 | `scripts/browser-check.mjs` | 零依赖真实浏览器验收（首屏、精简目录、回退） | FR01、FR05 |
+| `scripts/status.mjs` | 运行状态汇总与 `src/data/status.json` | FR15、FR16 |
 | `start-dashboard.cmd`、`scripts/start-dashboard.ps1` | Windows 后台启动、服务复用与浏览器打开 | FR15 |
 | `.github/workflows/sync-data.yml` | 定时采集、artifact 保存及数据提交 | FR15 |
 | `help.html` | 数据范围与使用说明 | FR16 |

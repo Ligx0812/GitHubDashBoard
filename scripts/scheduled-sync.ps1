@@ -99,6 +99,12 @@ try {
             Add-Content -LiteralPath (Join-Path $logDirectory 'precompute-error.log') -Value ('{0} precompute failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message) -Encoding UTF8
         }
     }
+    # 采集结束后刷新运行状态（供页面/运维读取）；失败只记日志。
+    $statusScript = Join-Path $PSScriptRoot 'status.mjs'
+    if (Test-Path -LiteralPath $statusScript) {
+        try { & $nodePath $statusScript --root $projectRoot --write | Out-Null }
+        catch { Add-Content -LiteralPath (Join-Path $logDirectory 'status-error.log') -Value ('{0} status failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message) -Encoding UTF8 }
+    }
     exit $exitCode
 } finally {
     if (-not $child.HasExited) { Stop-Process -Id $child.Id }
