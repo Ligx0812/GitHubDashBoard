@@ -10,6 +10,8 @@
 
 Windows 可直接双击项目目录中的 `start-dashboard.cmd`，自动在后台启动服务并打开浏览器；重复点击会复用已运行的服务。关闭浏览器不会关闭服务，重启电脑后再次双击即可。启动日志保存在 `.scratch/dashboard.log` 与 `.scratch/dashboard-error.log`。
 
+运行日志按保留策略自动清理：计划任务每轮开始前保留最近 200 轮、删除超过 14 天的日志，`coverage.jsonl.prev` 超过 64 MB 时删除，服务日志超过 5 MB 时滚动为 `.1` 备份；也可手动执行 `npm run prune:logs`（加 `-- --dry-run` 只统计不删除）。
+
 也可在终端运行（需要保持该终端中的服务运行）：
 
 ```bash
@@ -110,11 +112,17 @@ npm run sync -- --dry --limit 5 --budget 10
 
 `.github/workflows/sync-data.yml` 配置每两小时分批采集（每轮最多 750 个已有仓库，总请求预算 800，另受 API 剩余额度约束）。采集数据不再提交进 Git 仓库：每轮下载上一轮滚动 artifact `github-data-latest`，将包内三个 JSON 恢复到 `src/data` 并校验；采集结束后再次验证文件完整性，以同名 artifact 发布（保留 30 天）。即使采集步骤失败，也保存校验通过的历史与状态，工作流仍报告失败；损坏或缺失文件不发布。仓库不再承担大体积 JSON 的合并与膨胀。浏览器不会把 API 结果自动写回磁盘文件；本机数据以本地采集为准。
 
+**可选 SQLite 工作副本（Node 22.13+）**：设置 `GITHUB_PULSE_STORE=sqlite` 后，每轮采集结束把三个 JSON 导入 `src/data/pulse.db` 并逐字节校验；`npm run store import|export|verify|stats` 可手动回填、还原、校验。数据库是本地镜像（已 gitignore），删除后可从 JSON 重建；浏览器、静态服务与 Actions artifact 仍只读 JSON。未设置该变量时行为不变，Node 20 也照常工作。
+
+**首屏预计算**：`npm run precompute` 复用浏览器同一份装配函数（`assembleSnapshot`），把结果裁剪成页面实际读取的字段，写出 `src/data/precomputed.json`（榜单、指标、分类、业务观察；已 gitignore，本地服务按白名单提供）。页面启动时先读它渲染首屏，再加载全量数据替换；文件缺失或损坏时自动回退原流程；真实数据上约 552 KB，对应 45 MB 原始 JSON，生成约 2.5 秒，榜单与浏览器现算结果逐项一致（测试覆盖）。
+
 ## 验证
 
 ```bash
 npm test
 ```
+
+CI 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 24 上运行同一套测试；测试不需要安装任何依赖。SQLite 工作副本的测试需要 Node 22.13+，旧版本上自动跳过，其余测试不受影响。
 
 回归测试覆盖精确 UTC 基线、同日/跨日、负净增、缺失字段、加权分类与版本迁移、分类排序、Top10/Top30、真实曲线、API 分页/限额/失败、公开性、续跑和原子保存。
 
@@ -130,7 +138,10 @@ npm test
 - `scripts/fill-star-history.mjs`：按当期周/月榜缺口连续补齐历史，新统计日不受旧缓存两小时 TTL 阻挡。
 - `scripts/sync-scheduled.mjs`：协调本机八轮任务的历史补齐、元数据采集与新候选补齐，共享请求与时间预算。
 - `scripts/validate-data-artifact.mjs`：恢复与发布时校验三类 JSON，允许保留失败批次的有效进度。
-- `scripts/serve.mjs`：仅提供页面需要的静态文件，隐藏目录、凭据和脚本不可通过网页读取。
+- `scripts/serve.mjs`：仅提供页面需要的静态文件，隐藏目录、凭据和脚本不可通过网页读取；为静态资源提供 ETag / Last-Modified，条件请求返回 304。
+- `scripts/prune-run-logs.mjs`：运行日志与覆盖日志备份的保留策略（最近 200 轮 / 14 天，覆盖备份上限 64 MB），计划任务每轮调用。
+- `src/data/pulse-store.mjs`、`scripts/pulse-store.mjs`：三个 JSON 数据集与 SQLite 工作副本之间的导入 / 导出 / 逐字节校验；`npm run store` 是命令行入口。
+- `src/data/precompute.mjs`、`scripts/precompute.mjs`：首屏预计算，把采集数据装配成只含榜单、指标、分类与业务观察的紧凑文件 `src/data/precomputed.json`；`npm run precompute` 生成。
 - `DATA_SOURCE_AUDIT.md`：修复前的审计记录；当前行为以本 README 和实现为准。
 
 任务配置集中在 `scripts/sync-task-config.psd1`。安装器将新版任务放入专用目录，停用根目录旧任务，入口要求 `-ScheduleRevision v2`。旧任务或旧 XML 即使被重新启用，也会被入口拦截，并写入 `.scratch/scheduled-sync/retired-entry.jsonl`。新版健康检查还要求时段完全匹配、S4U 登录方式和正确入口标识；`-InteractiveOnly` 仅用于明确不需要注销运行的环境。

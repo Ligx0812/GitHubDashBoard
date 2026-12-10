@@ -1,0 +1,35 @@
+name: test
+
+# 本项目零运行依赖：测试只需要 Node（node:test），无需安装依赖。
+# Windows 任务入口测试只在 Windows 运行，其余测试两端一致。
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: [22, 24]
+        include:
+          - os: ubuntu-latest
+            node-version: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: 显示运行时版本
+        run: node --version
+      # Windows 的 cmd.exe 不展开通配符，统一用 bash 展开后交给 node，与 npm test 等价。
+      - name: 运行测试
+        shell: bash
+        run: node --test tests/*.test.mjs

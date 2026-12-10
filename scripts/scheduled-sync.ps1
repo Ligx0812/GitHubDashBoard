@@ -53,6 +53,15 @@ if ($VerifyConnection) {
 }
 $logDirectory = Join-Path $projectRoot '.scratch/scheduled-sync'
 New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
+# 运行日志保留：每轮开始前清理超量/过期日志与过大的覆盖备份，失败不影响本轮采集。
+$pruneScript = Join-Path $PSScriptRoot 'prune-run-logs.mjs'
+if (Test-Path -LiteralPath $pruneScript) {
+    try {
+        & $nodePath $pruneScript --dir $logDirectory --keep-runs 200 --max-age-days 14 | Out-Null
+    } catch {
+        Add-Content -LiteralPath (Join-Path $logDirectory 'prune-error.log') -Value ('{0} prune failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message) -Encoding UTF8
+    }
+}
 $stamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
 $prefix = if ($RecoveryWatch) { "$stamp-watch" } else { $stamp }
 $outputLog = Join-Path $logDirectory "$prefix.log"

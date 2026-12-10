@@ -2,6 +2,10 @@
 .scratch/
 *.xlsx
 
+# untracked local working copies and screenshots (not part of the product)
+_backup/
+_shots/
+
 # transient collector mutex
 src/data/.sync.lock
 src/data/.sync.lock.guard
@@ -12,4 +16,12 @@ src/data/github-snapshot.json
 src/data/star-history.json
 src/data/star-activity.json
 src/data/*.bak
+
+# SQLite working copy of the same data; rebuildable from the JSON files
+src/data/pulse.db
+src/data/pulse.db-wal
+src/data/pulse.db-shm
+
+# first-screen precompute, rebuilt by scripts/precompute.mjs
+src/data/precomputed.json
 

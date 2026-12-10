@@ -270,9 +270,16 @@ test('Search errors and incomplete_results reject, instead of succeeding with fa
   await assert.rejects(fetchGitHubProjects(), /403/);
 });
 
-test('saved snapshot retains structurally valid, traceable observations as collection evolves', async () => {
-  const saved = JSON.parse(await readFile(new URL('../src/data/github-snapshot.json', import.meta.url), 'utf8'));
-  const history = JSON.parse(await readFile(new URL('../src/data/star-history.json', import.meta.url), 'utf8'));
+test('saved snapshot retains structurally valid, traceable observations as collection evolves', async (t) => {
+  let saved, history;
+  try {
+    saved = JSON.parse(await readFile(new URL('../src/data/github-snapshot.json', import.meta.url), 'utf8'));
+    history = JSON.parse(await readFile(new URL('../src/data/star-history.json', import.meta.url), 'utf8'));
+  } catch (error) {
+    // 本地采集数据是 gitignore 的：CI 与干净检出没有这两份文件，跳过而不是失败。
+    if (error.code === 'ENOENT') return t.skip('本地采集数据不存在（CI/干净检出跳过）');
+    throw error;
+  }
   assert.ok(saved.projects.length > 0);
   assert.equal(new Set(saved.projects.map((project) => project.fullName.toLowerCase())).size, saved.projects.length);
   for (const project of saved.projects) {

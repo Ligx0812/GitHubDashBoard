@@ -11,6 +11,11 @@
     "sync": "node scripts/sync-github-data.mjs",
     "sync:history": "node scripts/sync-github-data.mjs --history-only",
     "sync:fill": "node scripts/fill-star-history.mjs",
+    "prune:logs": "node scripts/prune-run-logs.mjs",
+    "store": "node --disable-warning=ExperimentalWarning scripts/pulse-store.mjs",
+    "store:mirror": "node --disable-warning=ExperimentalWarning scripts/pulse-store.mjs mirror",
+    "store:verify": "node --disable-warning=ExperimentalWarning scripts/pulse-store.mjs verify",
+    "precompute": "node scripts/precompute.mjs",
     "test": "node --test tests/*.test.mjs"
   }
 }

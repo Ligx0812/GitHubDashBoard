@@ -83,6 +83,11 @@ flowchart LR
 | `src/data/star-activity.js` | 官方历史校验、统计窗口、缓存合并、分批刷新与限额回退 | FR05、FR06、FR15 |
 | `scripts/sync-github-data.mjs` | 历史优先采集、元数据更新、新项目发现、续跑和文件发布 | FR15 |
 | `scripts/serve.mjs` | 本地静态文件白名单服务与后台采集触发 | FR01、FR15、NFR03 |
+| `scripts/prune-run-logs.mjs` | 运行日志与覆盖日志备份的保留策略 | FR15 |
+| `src/data/pulse-store.mjs` | 三个 JSON 数据集与 SQLite 工作副本之间的导入、导出与逐字节校验 | FR15 |
+| `scripts/pulse-store.mjs` | `import` / `export` / `verify` / `mirror` / `stats` 命令入口 | FR15 |
+| `src/data/precompute.mjs` | 复用浏览器装配函数的首屏预计算（榜单、指标、分类、业务观察） | FR01、FR05、FR09、FR17 |
+| `scripts/precompute.mjs` | `npm run precompute` 命令入口 | FR15 |
 | `start-dashboard.cmd`、`scripts/start-dashboard.ps1` | Windows 后台启动、服务复用与浏览器打开 | FR15 |
 | `.github/workflows/sync-data.yml` | 定时采集、artifact 保存及数据提交 | FR15 |
 | `help.html` | 数据范围与使用说明 | FR16 |
@@ -142,6 +147,23 @@ status:
 ```
 
 校验要求包括非空周数组、合法周时间戳、每周恰有七个非负整数、日计数之和等于周总量、周时间戳不重复且不重叠。缓存合并优先保留较新成功记录。原始周数据用于重新计算当前窗口，不只保存汇总结果。
+
+### SQLite 工作副本（可选）
+
+`src/data/pulse-store.mjs` 把上述三个 JSON 数据集导入一个 SQLite 文件 `src/data/pulse.db`（Node 22.13+ 内置 `node:sqlite`），用于事务化写入、关系查询和后续预计算；它不是新的对外数据格式：
+
+- 导入、导出都保留原始的对象键顺序与数组顺序，重建结果与 JSON **逐字节相同**（缩进、换行、数字与转义全部一致），由 `verify` 命令和测试保证。
+- 数据库是本地镜像并已 gitignore，随时可删除；删除后由 JSON 重建，或反过来用 `export` 从数据库还原 JSON。
+- 浏览器、静态服务和 Actions artifact 继续只读三个 JSON；`import`/`export` 不改变发布顺序，也不改变“未知不补零”的数据语义。
+- 采集器只在 `GITHUB_PULSE_STORE=sqlite` 时于每轮结束执行 `mirror`（导入 + 逐字节校验），失败只告警并把退出码置 1，不阻塞本轮已保存的 JSON 结果。
+
+### 首屏预计算（准备中）
+
+`src/data/precompute.mjs` 复用浏览器同一份 `assembleSnapshot` 与选择函数，把装配结果裁剪为页面实际读取的字段，输出 `src/data/precomputed.json`：指标、分类计数、7/30 日飙升榜、3/7/30 日新建榜、近三年年度榜、商机 Top10 与两个业务观察面板。要点：
+
+- 同一份装配函数保证预计算与页面现算结果一致；测试逐项对比榜单、指标、分类、业务计数与裁剪后的字段值。
+- 页面启动时优先读取该文件渲染首屏，全量数据到达后替换；缺失或失败时静默回退原有流程；本地静态服务按白名单提供该文件（`src/data/precomputed.json`），未生成时返回 404，页面不受影响。
+- 真实样本上约 552 KB（gzip 后更小），生成约 2.5 秒；不含完整目录，筛选后的目录与搜索仍需全量数据，切换方案见后续阶段。
 
 ## 核心计算设计
 
@@ -247,7 +269,7 @@ CLI 先读取三类数据，解析 Token，再为官方历史分配约三分之�
 
 写入采用同目录临时文件后重命名替换。发布顺序为官方新增历史、本地 Stars 历史、元数据快照；快照最后发布，以降低声明了新样本却没有对应本地历史的风险。
 
-每个文件的替换是原子的，三个文件整体没有事务或统一版本锁。单个本地服务进程内通过 `collecting` 避免重入；Actions 使用 concurrency group 串行执行。跨进程通过 `.sync.lock` 互斥，活进程的锁不因年龄超过 30 分钟被回收；确认原进程退出后才接管。随机持有者标识保证只有取得锁的进程可释放，短期 `.sync.lock.guard` 串行化取得和释放操作。整体数据版本一致性仍可进一步完善。
+每个文件的替换是原子的，三个文件整体没有事务或统一版本锁。单个本地服务进程内通过 `collecting` 避免重入；Actions 使用 concurrency group 串行执行。跨进程通过 `.sync.lock` 互斥，活进程的锁不因年龄超过 30 分钟被回收；确认原进程退出后才接管。随机持有者标识保证只有取得锁的进程可释放，短期 `.sync.lock.guard` 串行化取得和释放操作。整体数据版本一致性仍可进一步完善。可选的 SQLite 镜像在 JSON 写入之后执行，只读 JSON，不改变上述发布顺序与锁语义。
 
 ## 参数与运行设计
 
@@ -272,7 +294,7 @@ CLI 每次正常同步先用已有可用仓库补历史，再发现和采集元�
 
 ### 本地运行
 
-执行 `npm run dev` 后服务监听 `127.0.0.1:4173`，可用 `PORT` 修改端口。`npm run preview` 使用同一个服务实现。服务默认只读；显式设置 `GITHUB_PULSE_AUTOSYNC=1` 后才通过共享协调器自动采集。已安装 v2 任务时，旧直接 CLI 自动触发将零请求退出，手动直采需 `--manual`。
+执行 `npm run dev` 后服务监听 `127.0.0.1:4173`，可用 `PORT` 修改端口。`npm run preview` 使用同一个服务实现。服务默认只读；显式设置 `GITHUB_PULSE_AUTOSYNC=1` 后才通过共享协调器自动采集。已安装 v2 任务时，旧直接 CLI 自动触发将零请求退出，手动直采需 `--manual`。运行日志与覆盖备份按保留策略清理：计划任务每轮开始前保留最近 200 轮、删除超过 14 天的运行日志，`coverage.jsonl.prev` 超过 64 MB 时删除；也可手动执行 `npm run prune:logs`。
 
 Windows 双击 `start-dashboard.cmd` 调用 PowerShell 启动脚本，复用已运行服务或以隐藏窗口启动 Node.js，并打开浏览器。日志位于 `.scratch/dashboard.log` 与 `.scratch/dashboard-error.log`。关闭浏览器不结束服务。
 
@@ -290,7 +312,7 @@ GitHub Actions 定时或手动运行采集，使用 `contents: read` 与 `action
 
 Token 仅附加到 GitHub 请求头，浏览器保存在 `sessionStorage`，不回填可见输入值；历史缓存与主题存于 `localStorage`。存储不可用时继续使用内存状态。描述、名称和翻译结果在插入 HTML 前转义，仓库 URL 从校验过的全名构造，外链使用 `noopener noreferrer`。
 
-本地服务只接受 GET 和 HEAD，并使用公共文件白名单与路径检查。返回 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 和 `Cache-Control: no-cache`；仅监听本机地址。
+本地服务只接受 GET 和 HEAD，并使用公共文件白名单与路径检查。返回 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 和 `Cache-Control: no-cache`；仅监听本机地址。文本资源附带 `ETag` 与 `Last-Modified`，`If-None-Match` / `If-Modified-Since` 命中时返回 304，数据文件保持 no-cache，让每次刷新都复核版本。
 
 页面使用原生模块、顶层 await、Fetch、AbortController 和 `AbortSignal.any`、`AbortSignal.timeout` 等能力，目标为支持这些 API 的现代浏览器。CSS 包含窄屏布局与减少动态效果设置。实际最低浏览器版本和视觉回归矩阵尚未定义。
 
@@ -308,6 +330,9 @@ Token 仅附加到 GitHub 请求头，浏览器保存在 `sessionStorage`，不�
 | `tests/repository-state.test.mjs` | 稳定 ID 去重、同名不同身份隔离、译文保留、改名与两类历史迁移 |
 | `tests/artifact.test.mjs` | 实际 ZIP 恢复路径、失败批次发布条件、产物完整性校验 |
 | `tests/fill-history.test.mjs` | 新统计日补齐、已覆盖跳过、单次尝试、冷却、共享预算、截止时间与八轮阶段协调 |
+| `tests/pulse-store.test.mjs` | JSON 与 SQLite 的导入/导出逐字节一致、键顺序、事务回滚、残留清理与 CLI 退出码（Node 22.13+，旧版本自动跳过） |
+| `tests/serve-http.test.mjs` | 白名单服务 200/304、ETag/Last-Modified、gzip、405 与隐藏路径 |
+| `tests/precompute.test.mjs` | 预计算与浏览器装配结果一致、字段白名单、业务计数、CLI 与数据库数据源 |
 
 自动化验证之外还需完成实际浏览器布局与键盘操作、本地文件白名单及启动脚本、真实接口权限、Actions 和静态部署更新链路的环境验收。
 
