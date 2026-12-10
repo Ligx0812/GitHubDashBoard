@@ -411,3 +411,39 @@ test('new identity history survives a later refresh from an older saved identity
   assert.equal(ui.app.getSnapshot().projects[0].githubId, 20);
   assert.equal(ui.app.getSnapshot().projects[0].weekAdded, expected);
 });
+
+
+test('首屏先渲染预计算，全量数据到达后替换', async () => {
+  const elements = new Map();
+  const get = (selector) => { if (!elements.has(selector)) elements.set(selector, element()); return elements.get(selector); };
+  const document = { body: element(), hidden: false, querySelector: get, querySelectorAll: () => [], addEventListener() {} };
+  const storage = { getItem: () => null, setItem() {}, removeItem() {} };
+  const precomputed = {
+    schemaVersion: 1, windowEnd: null, fetchedAt: null, source: 'cached',
+    metrics: { tracked: 42, pushes: 42, newToday: 7, weekKnown: 40, weeklyStars: 1234, lastUpdated: null },
+    stats: { projects: 42 }, categories: [{ id: 'web', label: 'Web', count: 42 }],
+    boards: {
+      surge: [{ days: 7, field: 'weekAdded', limit: 30, windowEnd: null,
+        coverage: { eligible: 1, candidates: 1, pending: 0, accelerating: 0 },
+        projects: [{ fullName: 'pre/a', name: 'a', stars: 5, availability: 'available' }] }],
+      newGrowth: [], yearly: [], opportunity: [],
+    },
+    business: [],
+  };
+  let release;
+  const pendingLoad = new Promise((resolveLoad) => { release = resolveLoad; });
+  const fetchStub = async (url) => String(url).includes('precomputed')
+    ? { ok: true, json: async () => precomputed } : { ok: false, status: 404 };
+  const context = vm.createContext({ ...data, ...business, document, window: {}, sessionStorage: storage, localStorage: storage,
+    fetch: fetchStub, loadDashboardData: () => pendingLoad,
+    fetchGitHubProjects: async () => { throw new Error('offline'); }, refreshStarActivity: async (_projects, cache) => cache,
+    AbortController, setTimeout: (fn, ms) => setTimeout(fn, ms)?.unref?.() ?? 1, clearTimeout, setInterval: () => 1 });
+  const running = vm.runInContext(`(async () => { ${source}\n })()`, context, { filename: 'app.js' });
+  await nextTurn(); await nextTurn();
+  assert.equal(get('#trackedCount').textContent, '42');
+  assert.match(get('#surgeBoardTable').innerHTML, /pre\/a/);
+  release(data.assembleSnapshot([{ fullName: 'saved/b', name: 'b', stars: 9, availability: 'available', fetchedAt: new Date().toISOString() }], {}));
+  await running; await nextTurn();
+  assert.equal(get('#trackedCount').textContent, '1');
+  assert.doesNotMatch(get('#surgeBoardTable').innerHTML, /pre\/a/);
+});
