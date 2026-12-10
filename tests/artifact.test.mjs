@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { validateDataArtifact } from '../scripts/validate-data-artifact.mjs';
+import { writeManifest } from '../scripts/manifest.mjs';
 
 const workflow = readFileSync(new URL('../.github/workflows/sync-data.yml', import.meta.url), 'utf8');
 const step = name => workflow.split(`- name: ${name}`)[1]?.split(/\r?\n      - /)[0] || '';
@@ -71,4 +72,32 @@ test('artifact validation keeps a partial checkpoint and rejects missing or corr
   await assert.rejects(validateDataArtifact(folder), /历史周记录无效/);
   unlinkSync(join(folder, 'github-snapshot.json'));
   await assert.rejects(validateDataArtifact(folder), /github-snapshot.json/);
+});
+
+test('artifact validation checks the manifest when present and tolerates its absence', async t => {
+  const folder = temp(t);
+  const files = {
+    'github-snapshot.json': { schemaVersion: 1, projects: [{ fullName: 'fixture/repo', availability: 'unavailable', fetchedAt: '2026-10-27T08:00:00Z', stars: 10, nextRetryAt: '2026-11-04T08:00:00Z' }], sync: { result: 'failed' } },
+    'star-history.json': { 'fixture/repo': { '2026-10-27': 10 } },
+    'star-activity.json': { schemaVersion: 1, repositories: { 'fixture/repo': { source: 'github-star-history', fetchedAt: '2026-10-28T08:00:00Z', weeks: [{ week: 1792886400, total: 7, days: [1, 1, 1, 1, 1, 1, 1] }] } }, status: { updated: 1 } },
+  };
+  for (const [file, value] of Object.entries(files)) writeFileSync(join(folder, file), JSON.stringify(value));
+  // 没有清单时行为不变。
+  assert.deepEqual(await validateDataArtifact(folder), { repositories: 1, histories: 1 });
+  const { manifest } = await writeManifest({ dir: folder });
+  assert.deepEqual(await validateDataArtifact(folder), { repositories: 1, histories: 1 });
+  // 结构合法但内容被替换的 JSON 仍要被清单拒绝。
+  writeFileSync(join(folder, 'star-history.json'), JSON.stringify({ 'fixture/repo': { '2026-10-27': 11 } }));
+  await assert.rejects(validateDataArtifact(folder), /data-manifest\.json 与文件内容不一致：star-history\.json/);
+  writeFileSync(join(folder, 'star-history.json'), JSON.stringify(files['star-history.json']));
+  // 清单只声明部分数据集同样失败，避免篡改后的清单悄悄缩小校验范围。
+  const partial = { ...manifest, files: manifest.files.filter(file => file.name !== 'star-activity.json') };
+  writeFileSync(join(folder, 'data-manifest.json'), JSON.stringify(partial));
+  await assert.rejects(validateDataArtifact(folder), /清单未列出/);
+  // 清单损坏时失败，而不是回退成“没有清单”。
+  writeFileSync(join(folder, 'data-manifest.json'), '{');
+  await assert.rejects(validateDataArtifact(folder), /不是有效 JSON/);
+  // 旧 artifact 没有清单：删掉后继续通过。
+  unlinkSync(join(folder, 'data-manifest.json'));
+  assert.deepEqual(await validateDataArtifact(folder), { repositories: 1, histories: 1 });
 });

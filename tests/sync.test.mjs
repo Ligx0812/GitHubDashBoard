@@ -1,12 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { atomicWriteJson, acquireSyncLock, releaseSyncLock, buildUpdateQueue, discoveryQueries, parseArguments,
-  recordDailySample, syncData, toSnapshotProject, translateDescriptions } from '../scripts/sync-github-data.mjs';
+import { createRequire } from 'node:module';
+import { atomicWriteJson, acquireSyncLock, releaseSyncLock, buildUpdateQueue, discoveryQueries, openPrimaryStore, parseArguments,
+  recordDailySample, syncData, toSnapshotProject, translateDescriptions, writeDataManifest } from '../scripts/sync-github-data.mjs';
+import { DATA_FILES } from '../src/data/pulse-store.mjs';
 import { calculateGrowth } from '../src/data/history.js';
 import { CATEGORY_VERSION } from '../src/data/github-data.js';
+
+const require = createRequire(import.meta.url);
+let sqliteAvailable = true;
+try { require('node:sqlite'); } catch { sqliteAvailable = false; }
+const skipSqlite = sqliteAvailable ? false : 'node:sqlite 需要 Node 22.13+';
 
 const NOW = '2026-09-28T08:00:00.000Z';
 const OLD = '2026-09-24T08:00:00.000Z';
@@ -661,4 +668,95 @@ test('CLI rejects malformed limits instead of silently skipping work', () => {
   assert.equal(parseArguments(['--no-discover', '--limit', '3', '--dry']).discover, false);
   assert.equal(discoveryQueries(NOW).length, 10);
   assert.equal(discoveryQueries(NOW).filter((q) => q.kind === 'surge').length, 3);
+});
+
+test('未设置 GITHUB_PULSE_STORE=sqlite 时采集器不打开数据库', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pulse-primary-off-'));
+  mkdirSync(join(root, 'src/data'), { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const warnings = [];
+  assert.equal(await openPrimaryStore({ root, env: {}, warn: message => warnings.push(message) }), null);
+  assert.equal(await openPrimaryStore({ root, env: { GITHUB_PULSE_STORE: 'json' }, warn: message => warnings.push(message) }), null);
+  assert.deepEqual(warnings, []);
+  assert.equal(existsSync(join(root, 'src/data/pulse.db')), false);
+});
+
+test('主存储打开失败或写入失败时只告警一次并整轮退回 JSON 模式', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pulse-primary-fail-'));
+  try {
+    const openWarnings = [];
+    assert.equal(await openPrimaryStore({ root, env: { GITHUB_PULSE_STORE: 'sqlite' }, warn: message => openWarnings.push(message),
+      storeModule: { openPulseStore: async () => { throw new Error('boom'); } } }), null);
+    assert.equal(openWarnings.length, 1);
+    assert.match(openWarnings[0], /JSON only/);
+
+    let writes = 0;
+    const fake = { openPulseStore: async () => ({
+      dbPath: 'fake.db',
+      loadDatasets: () => null,
+      saveSnapshot: () => { writes += 1; throw new Error('disk full'); },
+      saveHistory: () => { writes += 1; },
+      saveActivity: () => { writes += 1; },
+      verifyJson: async () => ({ ok: true }),
+      close: () => {},
+    }) };
+    const warnings = [];
+    const primary = await openPrimaryStore({ root, env: { GITHUB_PULSE_STORE: 'sqlite' }, warn: message => warnings.push(message), storeModule: fake });
+    assert.ok(primary);
+    assert.equal(primary.seed({ snapshot: {}, history: {}, activity: {} }), false);
+    assert.equal(primary.enabled, false);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /seed failed.*disk full/);
+    assert.equal(primary.saveHistory({}), false);
+    assert.equal(primary.saveActivity({}), false);
+    assert.equal(writes, 1, '降级后不再触达数据库');
+    assert.equal(primary.load(), null);
+    assert.equal(warnings.length, 1, '整轮只告警一次');
+    primary.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('SQLite 主存储按数据集往返，保存一个数据集不影响其他数据集', { skip: skipSqlite }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pulse-primary-roundtrip-'));
+  mkdirSync(join(root, 'src/data'), { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const warnings = [];
+  const primary = await openPrimaryStore({ root, env: { GITHUB_PULSE_STORE: 'sqlite' }, warn: message => warnings.push(message) });
+  assert.ok(primary);
+  t.after(() => primary.close());
+  assert.equal(primary.load(), null, '空库必须回退 JSON');
+  const snapshot = { schemaVersion: 1, fetchedAt: OLD, projects: [project('owner/a', OLD)] };
+  const history = { 'owner/a': { '2026-09-27': 100 } };
+  const activity = { schemaVersion: 1, repositories: {}, status: { requests: 0 } };
+  assert.equal(primary.seed({ snapshot, history, activity }), true);
+  assert.deepEqual(primary.load(), { snapshot, history, activity });
+  primary.saveSnapshot({ ...snapshot, fetchedAt: NOW, projects: [] });
+  const afterSnapshot = primary.load();
+  assert.deepEqual(afterSnapshot.snapshot.projects, []);
+  assert.deepEqual(afterSnapshot.history, history);
+  assert.deepEqual(afterSnapshot.activity, activity);
+  primary.saveActivity({ schemaVersion: 1, repositories: {}, status: { requests: 7 } });
+  assert.deepEqual(primary.load().activity.status.requests, 7);
+  assert.deepEqual(primary.load().history, history);
+  await primary.store.exportJson({ dir: join(root, 'src/data') });
+  assert.equal((await primary.verify()).ok, true);
+  primary.close();
+  assert.deepEqual(warnings, []);
+});
+
+test('采集器在非 dry 轮次后刷新数据清单，dry 不写', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pulse-manifest-'));
+  mkdirSync(join(root, 'src/data'), { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [file, value] of Object.entries({
+    'github-snapshot.json': { schemaVersion: 1, projects: [] },
+    'star-history.json': {},
+    'star-activity.json': { schemaVersion: 1, repositories: {}, status: {} },
+  })) writeFileSync(join(root, 'src/data', file), `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  assert.equal(await writeDataManifest({ root, dry: true, log: () => {}, warn: () => {} }), null);
+  assert.equal(existsSync(join(root, 'src/data/data-manifest.json')), false);
+  const manifest = await writeDataManifest({ root, log: () => {}, warn: () => {} });
+  assert.deepEqual(manifest.files.map(file => file.name), DATA_FILES);
+  assert.deepEqual(JSON.parse(readFileSync(join(root, 'src/data/data-manifest.json'), 'utf8')), manifest);
+  assert.equal(await writeDataManifest({ root: join(root, 'missing'), log: () => {}, warn: () => {} }), null, '清单写入失败只告警');
 });

@@ -204,6 +204,64 @@ test('CLI import/verify/export 与退出码', { skip }, async t => {
   assert.equal(run('nope', '--root', root).status, 2);
 });
 
+test('按数据集保存只替换自己的行，其他数据集保持完整', { skip }, async t => {
+  const root = tempRoot(t);
+  const dir = join(root, 'src/data');
+  const data = writeFixture(dir);
+  const store = await openPulseStore({ root });
+  cleanup(t, root, store);
+  assert.equal(store.loadDatasets(), null, '空库必须返回 null 让调用方回退 JSON');
+  await store.importJson();
+  assert.deepEqual(store.loadDatasets(), data);
+  const nextSnapshot = { ...data.snapshot, fetchedAt: '2026-12-11T00:00:00.000Z', projects: [data.snapshot.projects[0]] };
+  const snapshotCounts = store.saveSnapshot(nextSnapshot);
+  assert.equal(snapshotCounts.projects, 1);
+  assert.equal(snapshotCounts.historyRepositories, 2);
+  assert.equal(snapshotCounts.historyEntries, 3);
+  assert.equal(snapshotCounts.activityRepositories, 1);
+  const afterSnapshot = store.loadDatasets();
+  assert.deepEqual(afterSnapshot.snapshot, nextSnapshot);
+  assert.deepEqual(afterSnapshot.history, data.history);
+  assert.deepEqual(afterSnapshot.activity, data.activity);
+  const nextHistory = { 'owner/a': { '2026-12-10': 101 } };
+  assert.equal(store.saveHistory(nextHistory).historyEntries, 1);
+  const afterHistory = store.loadDatasets();
+  assert.deepEqual(afterHistory.history, nextHistory);
+  assert.deepEqual(afterHistory.snapshot, nextSnapshot);
+  assert.deepEqual(afterHistory.activity, data.activity);
+  const nextActivity = { schemaVersion: 1, repositories: {}, status: { requests: 0 } };
+  assert.equal(store.saveActivity(nextActivity).activityRepositories, 0);
+  const afterActivity = store.loadDatasets();
+  assert.deepEqual(afterActivity.activity, nextActivity);
+  assert.deepEqual(afterActivity.snapshot, nextSnapshot);
+  assert.deepEqual(afterActivity.history, nextHistory);
+});
+
+test('按数据集保存失败时回滚，旧数据与其他数据集不受影响', { skip }, async t => {
+  const root = tempRoot(t);
+  const dir = join(root, 'src/data');
+  const data = writeFixture(dir);
+  const store = await openPulseStore({ root });
+  cleanup(t, root, store);
+  await store.importJson();
+  const before = store.stats();
+  assert.throws(() => store.saveHistory({ 'owner/a': { '2026-12-10': 1.5 } }), /安全整数/);
+  assert.throws(() => store.saveSnapshot({ schemaVersion: 1, projects: 'broken' }), /projects/);
+  assert.throws(() => store.saveActivity({ schemaVersion: 1, repositories: [] }), /repositories/);
+  assert.deepEqual(store.stats(), before);
+  assert.deepEqual(store.loadDatasets(), data);
+});
+
+test('loadDatasets 在数据库内容不完整时返回 null 供调用方回退 JSON', { skip }, async t => {
+  const root = tempRoot(t);
+  writeFixture(join(root, 'src/data'));
+  const store = await openPulseStore({ root });
+  cleanup(t, root, store);
+  await store.importJson();
+  store.transaction(db => db.exec("DELETE FROM meta WHERE scope = 'snapshot' AND kind = 'projects'"));
+  assert.equal(store.loadDatasets(), null);
+});
+
 test('projectKey 优先稳定 githubId，缺失时回退小写全名', () => {
   assert.equal(projectKey({ githubId: 42, fullName: 'Owner/Repo' }), 'id:42');
   assert.equal(projectKey({ fullName: 'Owner/Repo' }), 'name:owner/repo');
