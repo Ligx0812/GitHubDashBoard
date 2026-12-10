@@ -288,6 +288,7 @@ function renderAll() {
  * ============================================================ */
 async function refresh({ silent = false } = {}) {
   if (S.busy) return;
+  S.liteMode = false;
   S.busy = true; $('#refreshButton').disabled = true; $('#refreshButton').classList.add('loading');
   const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 35000);
   try {
@@ -511,13 +512,42 @@ async function applyPrecomputedFirst() {
   } catch { return false; }
 }
 
+// 精简模式：预计算 + 目录（约 4 MB）即可渲染全部榜单、目录、业务面板；不再下载 45 MB 全量 JSON。
+// 用户点击“刷新数据”时才进入完整模式（现有实时采样与历史合并流程）。
+async function loadLiteData() {
+  if (typeof fetch !== 'function') return false;
+  try {
+    const [precomputed, directory] = await Promise.all([
+      fetch('./src/data/precomputed.json', { cache: 'no-cache' }).then(response => response.ok ? response.json() : null),
+      fetch('./src/data/directory.json', { cache: 'no-cache' }).then(response => response.ok ? response.json() : null),
+    ]);
+    if (!precomputed || !directory || precomputed.schemaVersion !== 1 || directory.schemaVersion !== 1) return false;
+    if (!Array.isArray(directory.projects) || !precomputedIsFresh(precomputed) || !precomputedIsFresh(directory)) return false;
+    S.precomputed = precomputed;
+    S.precomputedWindowEnd = precomputed.windowEnd || null;
+    S.activityCache = emptyStarActivity();
+    S.snapshot = {
+      projects: directory.projects, history: {}, starActivity: S.activityCache,
+      stats: precomputed.stats, categories: precomputed.categories, coverage: precomputed.coverage,
+      fetchedAt: precomputed.fetchedAt, lastUpdated: precomputed.fetchedAt, source: precomputed.source, warning: null,
+    };
+    S.liteMode = true;
+    renderAll();
+    $('#dataStatus').textContent = '已加载精简数据（榜单 + 目录）；点击"刷新数据"获取完整样本与实时刷新。';
+    return true;
+  } catch { return false; }
+}
+
 window.githubPulse = { getSnapshot: () => S.snapshot, refresh, setToken };
 try {
   await applyPrecomputedFirst();
-  S.snapshot = await loadDashboardData(); S.precomputedWindowEnd = null; renderAll();
+  S.liteMode = false;
+  if (!(await loadLiteData())) {
+    S.snapshot = await loadDashboardData(); S.precomputedWindowEnd = null; renderAll();
+  }
   // 快照就绪后再定位深链接，避免占位内容被榜单撑开后锚点偏移。
   alignInitialNavigation();
 } catch (error) { S.warning = `快照加载失败：${error.message}`; }
-refresh({ silent: true });
-setInterval(() => { if (!document.hidden) refresh({ silent: true }); }, 30 * 60000);
+if (!S.liteMode) refresh({ silent: true });
+setInterval(() => { if (!document.hidden) { if (S.liteMode) loadLiteData(); else refresh({ silent: true }); } }, 30 * 60000);
 setInterval(() => { if (S.snapshot && !S.busy) renderAll(); }, 60000);
