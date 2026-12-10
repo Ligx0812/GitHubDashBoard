@@ -25,4 +25,5 @@ src/data/pulse.db-shm
 # first-screen precompute and the compact directory, rebuilt by scripts/precompute.mjs
 src/data/precomputed.json
 src/data/directory.json
+src/data/status.json
 
