@@ -88,6 +88,7 @@ flowchart LR
 | `scripts/pulse-store.mjs` | `import` / `export` / `verify` / `mirror` / `stats` 命令入口 | FR15 |
 | `src/data/precompute.mjs` | 复用浏览器装配函数的首屏预计算（榜单、指标、分类、业务观察） | FR01、FR05、FR09、FR17 |
 | `scripts/precompute.mjs` | `npm run precompute` 命令入口 | FR15 |
+| `scripts/browser-check.mjs` | 零依赖真实浏览器验收（首屏、替换、回退） | FR01、FR05 |
 | `start-dashboard.cmd`、`scripts/start-dashboard.ps1` | Windows 后台启动、服务复用与浏览器打开 | FR15 |
 | `.github/workflows/sync-data.yml` | 定时采集、artifact 保存及数据提交 | FR15 |
 | `help.html` | 数据范围与使用说明 | FR16 |
@@ -164,6 +165,7 @@ status:
 - 同一份装配函数保证预计算与页面现算结果一致；测试逐项对比榜单、指标、分类、业务计数与裁剪后的字段值。
 - 页面启动时优先读取该文件渲染首屏，全量数据到达后替换；缺失或失败时静默回退原有流程；本地静态服务按白名单提供该文件（`src/data/precomputed.json`），未生成时返回 404，页面不受影响。
 - 真实样本上约 552 KB（gzip 后更小），生成约 2.5 秒；不含完整目录，筛选后的目录与搜索仍需全量数据，切换方案见后续阶段。
+- 页面只使用新鲜度合格的预计算（生成不超过 6 小时、统计日界不超过 2 天），过期时跳过并等待全量数据；本机八轮任务在采集结束自动重建。真实浏览器验收用 `npm run browser:check`（无头 Chrome + CDP，零依赖）。
 
 ## 核心计算设计
 

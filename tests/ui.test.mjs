@@ -419,7 +419,7 @@ test('首屏先渲染预计算，全量数据到达后替换', async () => {
   const document = { body: element(), hidden: false, querySelector: get, querySelectorAll: () => [], addEventListener() {} };
   const storage = { getItem: () => null, setItem() {}, removeItem() {} };
   const precomputed = {
-    schemaVersion: 1, windowEnd: null, fetchedAt: null, source: 'cached',
+    schemaVersion: 1, generatedAt: new Date().toISOString(), windowEnd: null, fetchedAt: null, source: 'cached',
     metrics: { tracked: 42, pushes: 42, newToday: 7, weekKnown: 40, weeklyStars: 1234, lastUpdated: null },
     stats: { projects: 42 }, categories: [{ id: 'web', label: 'Web', count: 42 }],
     boards: {

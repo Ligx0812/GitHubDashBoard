@@ -9,6 +9,19 @@ import { BUSINESS_VERTICALS, businessMaintenanceLabel, businessWindowLabel, sele
 
 export const PRECOMPUTED_FILE = 'precomputed.json';
 export const SCHEMA_VERSION = 1;
+export const PRECOMPUTED_MAX_AGE_MS = 6 * 3600000;
+export const PRECOMPUTED_MAX_WINDOW_LAG_MS = 2 * 86400000;
+
+/** 页面是否可以使用这份预计算：生成时间不超过 6 小时，统计日界不超过 2 天；缺失/无法解析视为过期。 */
+export function isPrecomputedFresh(data, {
+  now = Date.now(), maxAgeMs = PRECOMPUTED_MAX_AGE_MS, maxWindowLagMs = PRECOMPUTED_MAX_WINDOW_LAG_MS,
+} = {}) {
+  const generated = Date.parse(data?.generatedAt || '');
+  if (!Number.isFinite(generated) || now - generated > maxAgeMs) return false;
+  if (!data?.windowEnd) return true;
+  const windowEnd = Date.parse(data.windowEnd);
+  return Number.isFinite(windowEnd) && now - windowEnd <= maxWindowLagMs;
+}
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
 // 与 app.js 的 row()/筛选/业务面板实际读取的字段一致；新增字段时同步这里和测试。

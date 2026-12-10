@@ -490,12 +490,24 @@ function renderPrecomputed(data) {
   return true;
 }
 
+const PRECOMPUTED_MAX_AGE_MS = 6 * 3600000;
+const PRECOMPUTED_MAX_WINDOW_LAG_MS = 2 * 86400000;
+// 与 src/data/precompute.mjs 的 isPrecomputedFresh 保持一致：过期的预计算宁可不显示，也不先给旧榜单再跳变。
+function precomputedIsFresh(data, now = Date.now()) {
+  const generated = Date.parse(data?.generatedAt || '');
+  if (!Number.isFinite(generated) || now - generated > PRECOMPUTED_MAX_AGE_MS) return false;
+  if (!data?.windowEnd) return true;
+  const windowEnd = Date.parse(data.windowEnd);
+  return Number.isFinite(windowEnd) && now - windowEnd <= PRECOMPUTED_MAX_WINDOW_LAG_MS;
+}
 async function applyPrecomputedFirst() {
   if (typeof fetch !== 'function') return false;
   try {
     const response = await fetch('./src/data/precomputed.json', { cache: 'no-cache' });
     if (!response.ok) return false;
-    return renderPrecomputed(await response.json());
+    const data = await response.json();
+    if (!precomputedIsFresh(data)) return false;
+    return renderPrecomputed(data);
   } catch { return false; }
 }
 
