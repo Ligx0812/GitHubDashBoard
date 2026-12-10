@@ -96,7 +96,7 @@ function allBusinessProjects(verticalId = 'ecommerce') {
 }
 const sorted = (list, field, limit) => list.filter((project) => known(project[field])).slice().sort((a, b) => b[field] - a[field] || (b.stars || 0) - (a.stars || 0) || a.fullName.localeCompare(b.fullName)).slice(0, limit);
 function directoryProjects(list) {
-  const end = growthWindowEnd(S.snapshot);
+  const end = S.precomputedWindowEnd || growthWindowEnd(S.snapshot);
   const comparableGrowth = project => end && project.activityWindowEnd === end && known(project.weekAdded) ? project.weekAdded : -1;
   return list.slice().sort((a, b) => comparableGrowth(b) - comparableGrowth(a) || (known(b.stars) ? b.stars : -1) - (known(a.stars) ? a.stars : -1) || a.fullName.localeCompare(b.fullName));
 }
@@ -126,7 +126,7 @@ function row(project, index, field = 'stars', scope = 'directory') {
   const accel = project.accelerating
     ? `<span class="accel-badge" title="本周官方新增达到上周 3 倍以上">${icon('rise')} ${project.accelerationRatio !== null ? `×${project.accelerationRatio >= 10 ? Math.round(project.accelerationRatio) : project.accelerationRatio.toFixed(1)}` : '新爆发'}</span>` : '';
   const baseGrowthLabel = { weekAdded: '7 日新增', monthAdded: '30 日新增', threeDayAdded: '3 日新增', weekStars: '7 日净增', monthStars: '30 日净增' }[field];
-  const staleGrowth = (scope === 'directory' || businessScope) && known(project[field]) && project.activityWindowEnd !== growthWindowEnd(S.snapshot);
+  const staleGrowth = (scope === 'directory' || businessScope) && known(project[field]) && project.activityWindowEnd !== (S.precomputedWindowEnd || growthWindowEnd(S.snapshot));
   const growthLabel = staleGrowth ? `缓存 ${baseGrowthLabel} · 截至 ${cutoffLabel(project.activityWindowEnd)}` : baseGrowthLabel;
   return `<article class="repo-row">
     <span class="repo-rank">${String(index + 1).padStart(2, '0')}</span>
@@ -251,8 +251,7 @@ function renderRankings(list) {
   renderYearly(list);
   renderDirectory(list);
 }
-function renderYearly(list) {
-  const groups = selectYearlyTop30(S.snapshot, { category: S.category, query: $('#searchInput').value });
+function renderYearly(list, groups = selectYearlyTop30(S.snapshot, { category: S.category, query: $('#searchInput').value })) {
   const openYears = new Set($$('#yearlyBoard details[open]').map(element => Number(element.dataset.year)));
   const initialized = $('#yearlyBoard').dataset.initialized === 'true';
   markup('#yearlyBoard', groups.map((g, i) => `<details class="yearly-group" data-year="${g.year}" ${initialized ? openYears.has(g.year) ? 'open' : '' : i === 0 ? 'open' : ''}><summary class="yearly-group-head"><strong>${g.year} 年新建工程 <span class="top-badge">TOP 30</span></strong><span>${g.projects.length} / ${g.coverage.eligible} 个</span></summary><p class="panel-note">${i === 0 ? '本年度截至最近成功采样；' : ''}按当前累计 Stars 排序 · 当前筛选 ${g.coverage.candidates} 个该年工程 · ${g.coverage.candidates - g.coverage.eligible} 个总 Stars 待补</p>${g.projects.map((p, index) => row(p, index, 'stars', `year-${g.year}`)).join('') || empty(`${g.year} 年暂无符合筛选且创建日期与总 Stars 已核验的工程。`)}</details>`).join(''));
@@ -458,9 +457,52 @@ document.addEventListener('keydown', (event) => { if ((event.ctrlKey || event.me
 /* ============================================================
  * 启动与对外 API
  * ============================================================ */
+function renderPrecomputed(data) {
+  if (!data || data.schemaVersion !== 1 || !data.boards) return false;
+  S.precomputed = data; S.precomputedWindowEnd = data.windowEnd || null;
+  const m = data.metrics || {};
+  $('#trackedCount').textContent = number(m.tracked);
+  $('#newToday').textContent = m.newToday == null ? '—' : number(m.newToday);
+  $('#activityCoverage').textContent = m.pushes + '/' + m.tracked + ' 个仓库有已核验的推送时间';
+  $('#weeklyStars').textContent = m.weeklyStars == null ? '待获得' : delta(m.weeklyStars);
+  $('#growthCoverage').textContent = number(m.weekKnown) + ' / ' + number(m.tracked) + ' 个工程有完整历史' + (m.tracked ? ' · 覆盖 ' + (m.weekKnown / m.tracked * 100).toFixed(1) + '%' : '');
+  $('#lastUpdated').textContent = m.lastUpdated ? timeAgo(m.lastUpdated) + '采样' : '采样时间未记录';
+  markup('#categoryTabs', [{ id: 'all', label: '全部', count: m.tracked ?? 0 }, ...(data.categories || [])].map(c => '<button class="category-tab ' + (c.id === S.category ? 'active' : '') + '" data-category="' + esc(c.id) + '" aria-pressed="' + (c.id === S.category) + '">' + esc(c.label) + ' <span>' + number(c.count) + '</span></button>').join(''));
+  const surgeConfig = SURGE_BOARDS.find(b => b.days === S.surgeDays) || SURGE_BOARDS[0];
+  const surge = (data.boards.surge || []).find(b => b.days === S.surgeDays) || data.boards.surge?.[0];
+  if (surge) renderBoard('#surgeBoardTable', '#surgeExpand', surge.projects || [], surgeConfig.field, S.expandedBoards.surge, surgeConfig.limit, empty('正在加载完整数据…'));
+  const newConfig = NEW_GROWTH_BOARDS.find(b => b.days === S.newDays) || NEW_GROWTH_BOARDS[1];
+  const growth = (data.boards.newGrowth || []).find(b => b.days === S.newDays) || data.boards.newGrowth?.[1];
+  if (growth) renderBoard('#newBoardTable', '#newExpand', growth.projects || [], newConfig.field, S.expandedBoards.new, newConfig.limit, empty('正在加载完整数据…'));
+  if (data.boards.yearly) renderYearly([], data.boards.yearly);
+  if (data.boards.opportunity) markup('#opportunityTable', data.boards.opportunity.slice(0, 10).map((p, i) => row(p, i, 'opportunityScore', 'opportunity')).join(''));
+  for (const panel of data.business || []) {
+    const spec = BUSINESS_PANELS[panel.id];
+    if (!spec) continue;
+    markup('#' + spec.prefix + 'Table', directoryProjects(panel.projects || []).slice(0, PAGE_SIZE).map((p, i) => row(p, i, 'weekAdded', panel.id)).join('') || empty('正在加载完整数据…'));
+    $('#' + spec.prefix + 'NavCount').textContent = number(panel.count);
+    $('#' + spec.prefix + 'Count').textContent = '全部 ' + number(panel.count) + ' 个';
+    $('#' + spec.prefix + 'Subtitle').textContent = '近三年创建 · 近两年有维护 · 共 ' + number(panel.count) + ' 个';
+    $('#' + spec.prefix + 'Note').textContent = '预计算首屏：按共同截止日的 7 日新增排序，覆盖当前样本，不是 GitHub 全站。';
+    $('#' + spec.prefix + 'PageStatus').textContent = panel.count ? '第 1 / ' + Math.max(1, Math.ceil(panel.count / PAGE_SIZE)) + ' 页' : '0 个工程';
+  }
+  $('#dataStatus').textContent = '已显示预计算首屏；正在加载完整数据…';
+  return true;
+}
+
+async function applyPrecomputedFirst() {
+  if (typeof fetch !== 'function') return false;
+  try {
+    const response = await fetch('./src/data/precomputed.json', { cache: 'no-cache' });
+    if (!response.ok) return false;
+    return renderPrecomputed(await response.json());
+  } catch { return false; }
+}
+
 window.githubPulse = { getSnapshot: () => S.snapshot, refresh, setToken };
 try {
-  S.snapshot = await loadDashboardData(); renderAll();
+  await applyPrecomputedFirst();
+  S.snapshot = await loadDashboardData(); S.precomputedWindowEnd = null; renderAll();
   // 快照就绪后再定位深链接，避免占位内容被榜单撑开后锚点偏移。
   alignInitialNavigation();
 } catch (error) { S.warning = `快照加载失败：${error.message}`; }

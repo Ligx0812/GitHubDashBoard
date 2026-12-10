@@ -57,6 +57,9 @@ jobs:
         run: |
           node scripts/validate-data-artifact.mjs src/data
           echo "valid=true" >> "$GITHUB_OUTPUT"
+      - name: Build the first-screen precompute
+        if: ${{ !cancelled() && steps.validate.outputs.valid == 'true' }}
+        run: node scripts/precompute.mjs --source json
       - name: Publish data as the latest artifact
         if: ${{ !cancelled() && steps.validate.outputs.valid == 'true' }}
         uses: actions/upload-artifact@v4
@@ -67,4 +70,5 @@ jobs:
             src/data/github-snapshot.json
             src/data/star-history.json
             src/data/star-activity.json
+            src/data/precomputed.json
           retention-days: 30

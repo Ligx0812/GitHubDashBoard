@@ -35,6 +35,21 @@ function trimBoard(board) {
   return { ...rest, projects: trimList(projects) };
 }
 
+// 与 app.js 的 renderMetrics 默认视图（全部可用工程）一致。
+function summarizeMetrics(available, windowEnd, now) {
+  const week = available.filter(project => windowEnd && project.activityWindowEnd === windowEnd && Number.isFinite(project.weekAdded));
+  const pushes = available.filter(project => project.pushedAt && Number.isFinite(Date.parse(project.pushedAt)));
+  const recent = pushes.filter(project => now - Date.parse(project.pushedAt) >= 0 && now - Date.parse(project.pushedAt) <= 86_400_000);
+  return { tracked: available.length, pushes: pushes.length, newToday: pushes.length ? recent.length : null, weekKnown: week.length,
+    weeklyStars: week.length ? week.reduce((sum, project) => sum + project.weekAdded, 0) : null };
+}
+// 与 app.js 的 directoryProjects 一致：共同截止日的周新增优先，其余按总 Stars。
+function sortDirectory(list, windowEnd) {
+  const growth = project => windowEnd && project.activityWindowEnd === windowEnd && Number.isFinite(project.weekAdded) ? project.weekAdded : -1;
+  const stars = project => Number.isFinite(project.stars) ? project.stars : -1;
+  return list.slice().sort((a, b) => growth(b) - growth(a) || stars(b) - stars(a) || a.fullName.localeCompare(b.fullName));
+}
+
 /**
  * 用与浏览器相同的装配函数计算首屏数据，再把项目裁剪到页面实际读取的字段。
  * datasets: { snapshot, history, starActivity }，即三个 JSON 文件解析后的对象。
@@ -45,10 +60,13 @@ export function precomputeDashboard({ snapshot: saved = {}, history = {}, starAc
     coverage: saved.coverage || {}, warning: saved.warning ?? saved.warnings?.join('；') ?? null, now,
   });
   const projects = snapshot.projects;
+  const windowEnd = growthWindowEnd(snapshot);
+  const available = projects.filter(project => project.availability === 'available');
   return {
     schemaVersion: SCHEMA_VERSION,
     generatedAt: new Date(now).toISOString(),
-    windowEnd: growthWindowEnd(snapshot),
+    windowEnd,
+    metrics: { ...summarizeMetrics(available, windowEnd, now), lastUpdated: snapshot.lastUpdated || null },
     fetchedAt: snapshot.lastUpdated || null,
     source: snapshot.source,
     coverage: {
@@ -67,7 +85,7 @@ export function precomputeDashboard({ snapshot: saved = {}, history = {}, starAc
       opportunity: trimList(snapshot.opportunityTop10),
     },
     business: BUSINESS_VERTICALS.map(vertical => {
-      const list = selectBusinessProjects(projects, { business: vertical.id, now });
+      const list = sortDirectory(selectBusinessProjects(projects, { business: vertical.id, now }), windowEnd);
       return {
         id: vertical.id,
         label: vertical.label,

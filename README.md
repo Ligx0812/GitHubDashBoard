@@ -114,7 +114,7 @@ npm run sync -- --dry --limit 5 --budget 10
 
 **可选 SQLite 工作副本（Node 22.13+）**：设置 `GITHUB_PULSE_STORE=sqlite` 后，每轮采集结束把三个 JSON 导入 `src/data/pulse.db` 并逐字节校验；`npm run store import|export|verify|stats` 可手动回填、还原、校验。数据库是本地镜像（已 gitignore），删除后可从 JSON 重建；浏览器、静态服务与 Actions artifact 仍只读 JSON。未设置该变量时行为不变，Node 20 也照常工作。
 
-**首屏预计算**：`npm run precompute` 复用浏览器同一份装配函数（`assembleSnapshot`），把结果裁剪成页面实际读取的字段，写出 `src/data/precomputed.json`（榜单、指标、分类、业务观察；已 gitignore，本地服务按白名单提供）。当前页面仍走原有的完整数据加载，预计算文件是下一步切换首屏的数据契约；真实数据上约 552 KB，对应 45 MB 原始 JSON，生成约 2.5 秒，榜单与浏览器现算结果逐项一致（测试覆盖）。
+**首屏预计算**：`npm run precompute` 复用浏览器同一份装配函数（`assembleSnapshot`），把结果裁剪成页面实际读取的字段，写出 `src/data/precomputed.json`（榜单、指标、分类、业务观察；已 gitignore，本地服务按白名单提供）。页面启动时先读它渲染首屏，再加载全量数据替换；文件缺失或损坏时自动回退原流程；真实数据上约 552 KB，对应 45 MB 原始 JSON，生成约 2.5 秒，榜单与浏览器现算结果逐项一致（测试覆盖）。
 
 ## 验证
 
