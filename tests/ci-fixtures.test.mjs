@@ -10,7 +10,7 @@ import { REAL_DATASET_MIN_BYTES, SNAPSHOT_FILE, writeCiFixtures } from '../scrip
 const CLI = fileURLToPath(new URL('../scripts/ci-fixtures.mjs', import.meta.url));
 const DAY = 86400000;
 const NOW = Date.parse('2026-10-11T12:00:00Z');
-const DATA_FILES = ['github-snapshot.json', 'star-history.json', 'star-activity.json', 'precomputed.json', 'directory.json'];
+const DATA_FILES = ['github-snapshot.json', 'star-history.json', 'star-activity.json', 'precomputed.json', 'directory.json', 'directory/index.json', 'directory/chunk-000.json'];
 const dataPath = (root, name) => join(root, 'src/data', name);
 const readJson = (root, name) => JSON.parse(readFileSync(dataPath(root, name), 'utf8'));
 
@@ -30,6 +30,7 @@ test('CI fixture 生成确定性数据集并构建非空的预计算与目录', 
   assert.equal(summary.ok, true);
   assert.equal(summary.fixtureProjects, 8);
   assert.equal(summary.projects, 8);
+  assert.equal(summary.directoryChunks, 1);
   assert.deepEqual(summary.files, DATA_FILES);
   assert.equal(summary.source, 'json');
   assert.equal(summary.overwritten, false);
@@ -73,6 +74,24 @@ test('CI fixture 生成确定性数据集并构建非空的预计算与目录', 
   assert.equal(directory.windowEnd, expectedWindowEnd);
   assert.equal(directory.projects.length, 8);
   assert.ok(directory.projects.every(project => project.weekAdded !== null && project.activityWindowEnd === expectedWindowEnd));
+
+  // 静态分块精简模式：索引描述一块 8 个工程，块内容就是目录页顺序（周新增优先，其次 Stars）。
+  const index = readJson(root, 'directory/index.json');
+  assert.equal(index.schemaVersion, 1);
+  assert.equal(index.windowEnd, expectedWindowEnd);
+  assert.equal(index.total, 8);
+  assert.equal(index.chunkSize, 800);
+  assert.equal(index.chunks.length, 1);
+  assert.equal(index.chunks[0].path, 'chunk-000.json');
+  assert.equal(index.chunks[0].count, 8);
+  const chunk = JSON.parse(readFileSync(dataPath(root, 'directory/chunk-000.json'), 'utf8'));
+  assert.equal(chunk.length, 8);
+  const growth = project => project.activityWindowEnd === expectedWindowEnd && Number.isFinite(project.weekAdded) ? project.weekAdded : -1;
+  const stars = project => Number.isFinite(project.stars) ? project.stars : -1;
+  const pageOrder = directory.projects.slice().sort((a, b) => growth(b) - growth(a) || stars(b) - stars(a) || a.fullName.localeCompare(b.fullName)).map(project => project.fullName);
+  assert.deepEqual(chunk.map(project => project.fullName), pageOrder);
+  assert.equal(index.chunks[0].first, pageOrder[0]);
+  assert.equal(index.chunks[0].last, pageOrder.at(-1));
 });
 
 test('同一 now 的重复运行逐字节一致（幂等地覆盖 fixture）', async t => {

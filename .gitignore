@@ -28,5 +28,7 @@ src/data/data-manifest.json
 # first-screen precompute and the compact directory, rebuilt by scripts/precompute.mjs
 src/data/precomputed.json
 src/data/directory.json
+# static-lite chunk index/chunks, rebuilt by scripts/precompute.mjs
+src/data/directory/
 src/data/status.json
 

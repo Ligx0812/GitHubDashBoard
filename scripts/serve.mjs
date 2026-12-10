@@ -9,6 +9,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const port = Number(process.env.PORT || 4173);
 const host = process.env.HOST || '127.0.0.1';
 const publicFiles = new Set(['index.html', 'help.html', 'app.js', 'styles.css', 'favicon.svg', 'src/data/github-data.js', 'src/data/business-verticals.js', 'src/data/business-seeds.js', 'src/data/repository-exclusions.js', 'src/data/history.js', 'src/data/star-activity.js', 'src/data/repository-state.js', 'src/data/star-activity.json', 'src/data/github-snapshot.json', 'src/data/star-history.json', 'src/data/precomputed.json', 'src/data/directory.json', 'src/data/status.json']);
+// 静态分块精简模式的目录索引与块只暴露固定命名格式，其余 src/data/directory 内容仍不可读。
+const STATIC_DIRECTORY_FILE = /^src\/data\/directory\/(?:index|chunk-\d{3,})\.json$/;
+const isPublicFile = (name) => publicFiles.has(name) || STATIC_DIRECTORY_FILE.test(name);
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8' };
 // Text assets compress ~6-15x; binary (none here) would be skipped.
 const COMPRESSIBLE = new Set(['.json', '.js', '.css', '.html', '.svg']);
@@ -220,7 +223,7 @@ const server = createServer(async (request, response) => {
     if (requestUrl.pathname === '/api/boards') return serveBoardsApi(request, response, requestUrl);
     const name = decodeURIComponent(requestUrl.pathname).replace(/^\/+/, '') || 'index.html';
     const path = resolve(root, name);
-    if (!path.startsWith(root + sep) || !publicFiles.has(name)) { response.writeHead(404); return response.end('Not found'); }
+    if (!path.startsWith(root + sep) || !isPublicFile(name)) { response.writeHead(404); return response.end('Not found'); }
     const info = await stat(path);
     if (!info.isFile()) throw new Error('Not a file');
     const etag = entityTag(info);

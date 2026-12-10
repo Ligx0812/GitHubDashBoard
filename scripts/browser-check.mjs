@@ -1,6 +1,7 @@
 // 真实浏览器验收（零依赖）：启动本地静态服务与无头 Chrome，用 CDP 验证
 // 1) 有本地 API 时进入服务端精简模式：只请求 precomputed.json + /api/*，不下载 directory.json/全量 JSON；
-// 2) 限速下预计算首屏可见；3) 页面能完成服务端目录与榜单渲染；4) API 与目录均不可用时回退完整加载。
+// 2) 限速下预计算首屏可见；3) 无本地 API 的静态部署进入 static-lite：只取目录索引 + 当前页块；
+// 4) API 与目录文件均不可用时回退完整加载。
 // 默认自动选择空闲端口，并行任务不会互相占用；--port/--debug-port 仍可显式指定。
 // 用法: node scripts/browser-check.mjs [--chrome <路径>] [--port 0] [--debug-port 0] [--out <目录>]
 import { spawn, spawnSync } from 'node:child_process';
@@ -93,6 +94,19 @@ async function expectedDirectoryRows(port) {
   }
 }
 
+// 静态分块模式的行数由目录索引的 total 决定；索引不存在（本地还没重建预计算）时跳过该场景。
+async function expectedStaticDirectoryRows(port) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/src/data/directory/index.json`);
+    if (!response.ok) return null;
+    const index = await response.json();
+    if (!Number.isSafeInteger(index.total) || index.total < 1) return null;
+    return Math.min(PAGE_SIZE, index.total);
+  } catch {
+    return null;
+  }
+}
+
 async function connectCdp(debugPort) {
   const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
   const page = targets.find((target) => target.type === 'page');
@@ -133,7 +147,7 @@ const STATE = `(() => {
     newRows: rows('#newBoardTable'),
     directoryRows: rows('#repositoryTable'),
     businessRows: rows('#businessTable'),
-    resources: resources.filter(entry => /precomputed|github-snapshot|star-history\\.json|star-activity\\.json|directory\\.json|^\\/api\\//.test(entry.path)),
+    resources: resources.filter(entry => /precomputed|github-snapshot|star-history\\.json|star-activity\\.json|directory\\.json|directory\\/index\\.json|directory\\/chunk-\\d+\\.json|^\\/api\\//.test(entry.path)),
   };
 })()`;
 
@@ -206,6 +220,7 @@ async function main() {
   const report = { chrome: chromePath, port, debugPort };
   const check = (label, ok, detail) => { if (!ok) failures.push({ label, detail }); };
   let minDirectoryRows = PAGE_SIZE;
+  let minStaticRows = null;
 
   try {
     server = spawn(process.execPath, ['scripts/serve.mjs'], {
@@ -214,6 +229,8 @@ async function main() {
     if (!(await waitForHttp(`http://127.0.0.1:${port}/`, 8000))) throw new Error('本地服务未启动');
     minDirectoryRows = await expectedDirectoryRows(port);
     report.expectedDirectoryRows = minDirectoryRows;
+    minStaticRows = await expectedStaticDirectoryRows(port);
+    report.expectedStaticDirectoryRows = minStaticRows;
     chrome = spawn(chromePath, chromeArguments(debugPort, profile), { stdio: 'ignore' });
     let connected = false;
     for (let attempt = 0; attempt < 40 && !connected; attempt += 1) {
@@ -269,8 +286,24 @@ async function main() {
     report.liteLoaded = await waitFor((state) => state.mode === 'server-lite' && state.directoryRows >= minDirectoryRows, 30000, '服务端精简目录');
     check('限速恢复后服务端精简数据完成', report.liteLoaded.directoryRows >= minDirectoryRows && report.liteLoaded.surgeRows > 0, report.liteLoaded);
 
-    // 3) 回退：预计算、接口与目录都不可用时仍完整加载
-    await send('Network.setBlockedURLs', { urls: ['*precomputed.json*', '*directory.json*', '*/api/*'] });
+    // 3) 静态部署（无本地 API）：屏蔽 /api/*，页面进入 static-lite，只取目录索引 + 当前页块。
+    // 索引不存在（本地还没重建预计算）时跳过该场景，CI fixture 总会生成索引。
+    await send('Network.setBlockedURLs', { urls: ['*/api/*'] });
+    if (minStaticRows) {
+      await navigate(`http://127.0.0.1:${port}/?static=1`);
+      report.staticLite = await waitFor((state) => state.mode === 'static-lite' && state.directoryRows >= minStaticRows && state.surgeRows > 0, 30000, '静态分块精简数据');
+      await shoot('static-lite.png');
+      const staticPaths = report.staticLite.resources.map((entry) => entry.path);
+      check('静态分块模式渲染目录、榜单与业务面板', report.staticLite.directoryRows >= minStaticRows && report.staticLite.surgeRows > 0 && report.staticLite.businessRows > 0 && report.staticLite.tracked !== '', report.staticLite);
+      check('静态分块模式不请求 45 MB 全量 JSON', !report.staticLite.resources.some((entry) => entry.name === 'github-snapshot.json'), report.staticLite.resources);
+      check('静态分块模式不请求整份 directory.json', !report.staticLite.resources.some((entry) => entry.name === 'directory.json'), report.staticLite.resources);
+      check('静态分块模式请求目录索引与块', staticPaths.some((path) => path.endsWith('/directory/index.json')) && staticPaths.some((path) => /\/directory\/chunk-\d+\.json$/.test(path)), report.staticLite.resources);
+    } else {
+      report.staticLite = { skipped: true, reason: 'src/data/directory/index.json 不存在；先运行 npm run precompute' };
+    }
+
+    // 4) 回退：预计算、接口、目录文件与分块都不可用时仍完整加载
+    await send('Network.setBlockedURLs', { urls: ['*precomputed.json*', '*directory.json*', '*/api/*', '*src/data/directory/*'] });
     await navigate(`http://127.0.0.1:${port}/?fallback=1`);
     report.fallback = await waitFor((state) => state.directoryRows > 0 && state.tracked !== '' && state.mode === 'full', 90000, '回退加载');
     await shoot('fallback.png');
@@ -310,8 +343,10 @@ async function main() {
     port,
     debugPort,
     expectedDirectoryRows: minDirectoryRows,
+    expectedStaticDirectoryRows: minStaticRows,
     firstPaint: report.firstPaint && { tracked: report.firstPaint.tracked, precomputed: report.firstPaint.precomputed, surgeRows: report.firstPaint.surgeRows },
     final: report.final && { mode: report.final.mode, tracked: report.final.tracked, directoryRows: report.final.directoryRows, surgeRows: report.final.surgeRows, businessRows: report.final.businessRows },
+    staticLite: report.staticLite && { mode: report.staticLite.mode, skipped: report.staticLite.skipped, reason: report.staticLite.reason, tracked: report.staticLite.tracked, directoryRows: report.staticLite.directoryRows, surgeRows: report.staticLite.surgeRows },
     fallback: report.fallback && { mode: report.fallback.mode, tracked: report.fallback.tracked, directoryRows: report.fallback.directoryRows },
     order: report.order && report.order.map((entry) => `${entry.path}@${entry.start}ms`),
   }, null, 2));

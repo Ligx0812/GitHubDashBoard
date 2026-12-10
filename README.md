@@ -114,7 +114,7 @@ npm run sync -- --dry --limit 5 --budget 10
 
 **SQLite 主存储（可选，Node 22.13+）**：设置 `GITHUB_PULSE_STORE=sqlite` 后，采集器以 `src/data/pulse.db` 为主工作存储。每次运行只打开一次（打开失败只告警并退回 JSON 模式），数据库非空时直接从库中载入三个数据集，空库时才读 JSON 并冷启动导入一次；之后每个原有写盘点（官方历史刷新、候选探测、可续跑检查点、收尾发布）都双写：先原子替换 JSON，再按数据集事务保存 SQLite（一次事务只替换该数据集的行，其他数据集不受影响）。任一数据库写入失败只告警一次并在本轮剩余时间退回 JSON 模式，绝不影响采集结果；轮次结束只做逐字节核对，不再用 JSON 重新导入数据库，避免旧 JSON 覆盖更新的数据。本地历史补齐（`npm run sync:fill` 与八轮协调器）在启用时同样双写官方历史，避免下一轮从数据库读回旧值。`npm run store import|export|verify|stats` 可手动回填、还原、校验；数据库已 gitignore，删除后可从 JSON 重建。浏览器、静态服务与 Actions artifact 仍只读 JSON。未设置该变量时行为不变，Node 20 也照常工作；从纯 JSON 模式切换到主存储前可先运行 `npm run store import`，确保数据库与 JSON 对齐（数据库非空时以数据库为准）。
 
-**首屏预计算**：`npm run precompute` 复用浏览器同一份装配函数（`assembleSnapshot`），把结果裁剪成页面实际读取的字段，写出 `src/data/precomputed.json`（榜单、指标、分类、业务观察；已 gitignore，本地服务按白名单提供）。页面启动时先读 `precomputed.json` 渲染首屏，再读 `directory.json` 进入**精简模式**：列表、搜索、榜单、业务面板全部可用且不再请求 45 MB 全量 JSON；点击“刷新数据”才进入完整模式（实时采样与历史合并）。两份文件缺失、过期或损坏时自动回退原来的完整加载流程；真实数据上约 552 KB，对应 45 MB 原始 JSON，生成约 2.5 秒，榜单与浏览器现算结果逐项一致（测试覆盖）。页面只使用新鲜度合格的预计算（生成不超过 6 小时、统计日界不超过 2 天），否则跳过并等待全量数据；本机八轮计划任务在每轮采集结束后自动重建，失败只写 `.scratch/scheduled-sync/precompute-error.log`，不影响采集结果。
+**首屏预计算与分级精简加载**：`npm run precompute` 复用浏览器同一份装配函数（`assembleSnapshot`），把结果裁剪成页面实际读取的字段，写出 `src/data/precomputed.json`（榜单、指标、分类、业务观察；已 gitignore，本地服务按白名单提供）与 `src/data/directory.json`（全部可用工程 + 派生字段）。此外按页面目录顺序（共同截止日的 7 日新增 → 总 Stars → `fullName`）把目录切成每块 800 个工程的 `src/data/directory/index.json` + `chunk-000.json`、`chunk-001.json`…（同样已 gitignore）。索引记录 `schemaVersion`、`generatedAt`、`windowEnd`、`total`、`chunkSize`、`projectFields` 与 `chunks[{path,count,first,last}]`，块内对象与 `directory.json` 完全一致，页面按索引拼接即可得到全局目录顺序。页面启动时先读 `precomputed.json` 渲染首屏，再按可用性逐级回退：本地 API 可用时进入**服务端精简模式**（只请求 `/api/boards` + `/api/directory`）；纯静态部署进入**静态分块精简模式**（static-lite，只取目录索引 + 当前页所需块，翻页按需取块，首屏后后台低并发补齐其余块供搜索/领域筛选使用；**筛选只作用于目录**，榜单、业务面板与指标仍是全局预计算视图）；索引或块缺失、过期、损坏时回退**目录文件精简模式**（下载约 16.7 MB 的 `directory.json`）；两者都不可用才回退 45 MB 全量 JSON。点击“刷新数据”始终进入完整模式（实时采样与历史合并）。页面只使用新鲜度合格的预计算与索引（生成不超过 6 小时、统计日界不超过 2 天），否则跳过并等待全量数据。真实数据上 `precomputed.json` 约 552 KB、`directory.json` 约 16.7 MB（11401 个工程），按块后首屏只取约 1.2 MB 的第一块；生成约 2.5 秒，榜单与浏览器现算结果逐项一致（测试覆盖）。本机八轮计划任务在每轮采集结束后自动重建，失败只写 `.scratch/scheduled-sync/precompute-error.log`，不影响采集结果。静态部署需要同时发布 `src/data/precomputed.json`、`src/data/directory.json` 与 `src/data/directory/`（索引 + 块）；只发布前两者时页面仍可工作，但会退化为目录文件精简模式。
 
 ## 验证
 
@@ -126,7 +126,7 @@ node scripts/ci-fixtures.mjs
 npm run browser:check
 ```
 
-`npm test` 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 24 上运行，测试不需要安装任何依赖。真实浏览器验收由 `.github/workflows/e2e.yml` 在 ubuntu-latest 的干净检出上执行：`node scripts/ci-fixtures.mjs` 先写出确定性的 8 个样例工程、本地 Star 历史与官方周历史，再调用真实的 `src/data/precompute.mjs` 生成 `precomputed.json` 与 `directory.json`（所有日期相对同一个 `now`，同一输入的产物逐字节一致），随后 `npm run browser:check` 使用 runner 自带的 Chrome 检查预计算首屏、服务端精简目录与回退加载，并把 `.scratch/browser-check` 的报告与截图作为 artifact 上传。fixture 生成器只用于 CI：既有快照超过 1 MB 时必须显式加 `--force`，`--root <目录>` 可写入临时副本。平时仍可在本机直接运行 `npm run browser:check`。SQLite 主存储与按数据集写入的测试需要 Node 22.13+，旧版本上自动跳过，其余测试不受影响；清单、artifact 校验与采集器双写测试不依赖数据库版本。
+`npm test` 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 24 上运行，测试不需要安装任何依赖。真实浏览器验收由 `.github/workflows/e2e.yml` 在 ubuntu-latest 的干净检出上执行：`node scripts/ci-fixtures.mjs` 先写出确定性的 8 个样例工程、本地 Star 历史与官方周历史，再调用真实的 `src/data/precompute.mjs` 生成 `precomputed.json`、`directory.json` 与 `src/data/directory/`（索引 + 块；所有日期相对同一个 `now`，同一输入的产物逐字节一致），随后 `npm run browser:check` 使用 runner 自带的 Chrome 检查预计算首屏、服务端精简目录、**静态分块精简模式**与回退加载，并把 `.scratch/browser-check` 的报告与截图作为 artifact 上传。静态分块场景会屏蔽 `/api/*`，断言页面进入 `static-lite`、目录行数取自索引 `total`，且没有请求 `directory.json` 或 `github-snapshot.json`；本地还没重建目录索引时该场景在报告中标记为跳过（CI fixture 总会生成索引）。fixture 生成器只用于 CI：既有快照超过 1 MB 时必须显式加 `--force`，`--root <目录>` 可写入临时副本。平时仍可在本机直接运行 `npm run browser:check`。SQLite 主存储与按数据集写入的测试需要 Node 22.13+，旧版本上自动跳过，其余测试不受影响；清单、artifact 校验与采集器双写测试不依赖数据库版本。
 
 回归测试覆盖精确 UTC 基线、同日/跨日、负净增、缺失字段、加权分类与版本迁移、分类排序、Top10/Top30、真实曲线、API 分页/限额/失败、公开性、续跑和原子保存。
 
@@ -146,12 +146,12 @@ npm run browser:check
 - `scripts/prune-run-logs.mjs`：运行日志与覆盖日志备份的保留策略（最近 200 轮 / 14 天，覆盖备份上限 64 MB），计划任务每轮调用。
 - `src/data/pulse-store.mjs`、`scripts/pulse-store.mjs`：三个 JSON 数据集与 SQLite 主存储之间的导入 / 导出 / 逐字节校验，以及采集器使用的按数据集事务写入（`saveSnapshot` / `saveHistory` / `saveActivity`）与 `loadDatasets`；`npm run store` 是命令行入口。
 - `scripts/manifest.mjs`、`src/data/data-manifest.json`：数据清单（`schemaVersion: 1`，固定顺序记录三个 JSON 的 `bytes` 与 `sha256`）；`npm run manifest` 打印清单，`--write` 写入文件，采集器每轮非 dry 结束后自动刷新，artifact 恢复/发布时按清单校验。清单文件已 gitignore。
-- `src/data/precompute.mjs`、`scripts/precompute.mjs`：首屏预计算，把采集数据装配成只含榜单、指标、分类与业务观察的紧凑文件 `src/data/precomputed.json`，以及供精简模式使用的 `src/data/directory.json`（可用工程 + 派生字段）；`npm run precompute` 生成。
-- `serve.mjs` 另提供只读目录分页 API `GET /api/directory?page=&pageSize=&category=&query=`（与页面同一套排序/筛选，供精简模式按页取数）。
+- `src/data/precompute.mjs`、`scripts/precompute.mjs`：首屏预计算，把采集数据装配成只含榜单、指标、分类与业务观察的紧凑文件 `src/data/precomputed.json`、供精简模式使用的 `src/data/directory.json`（可用工程 + 派生字段），以及静态分块模式使用的 `src/data/directory/index.json` + `chunk-xxx.json`（每块 800 个工程，按页面目录顺序切块）；`npm run precompute` 生成，`--dry-run` 只计算不写文件。
+- `serve.mjs` 另提供只读目录分页 API `GET /api/directory?page=&pageSize=&category=&query=`（与页面同一套排序/筛选，供精简模式按页取数），并按固定命名白名单提供 `src/data/directory/index.json` 与 `chunk-xxx.json`。
 - `scripts/status.mjs`：运行状态汇总（采集时间、覆盖率、预计算/目录年龄与体积、调度任务、健康原因）；`npm run status` 打印，`npm run status -- --write` 写入 `src/data/status.json`（本机八轮任务采集后自动刷新，本地服务按白名单提供）。
-- `scripts/browser-check.mjs`：零依赖真实浏览器验收（启动本地服务与无头 Chrome，用 CDP 检查首屏、服务端精简与回退），`npm run browser:check`；默认自动选择空闲端口，`--port` / `--debug-port` 可显式指定，CI 下自动补充无沙箱参数。
-- `scripts/ci-fixtures.mjs`：CI 专用 fixture 生成器。在干净检出上写出确定性的 `github-snapshot.json` / `star-history.json` / `star-activity.json`，再调用真实预计算生成 `precomputed.json` / `directory.json`；拒绝覆盖超过 1 MB 的真实快照（除非显式 `--force`），支持 `--root <目录>` 写入临时副本，并输出 JSON 摘要。
-- `.github/workflows/e2e.yml`：在 ubuntu-latest 上运行上述 fixture 生成与 `npm run browser:check`，把 `.scratch/browser-check` 的报告和截图保存为 artifact（保留 7 天）。
+- `scripts/browser-check.mjs`：零依赖真实浏览器验收（启动本地服务与无头 Chrome，用 CDP 检查预计算首屏、服务端精简、静态分块精简与回退；静态分块场景屏蔽 `/api/*` 并断言不请求 `directory.json`/全量 JSON 且目录来自索引与块），`npm run browser:check`；默认自动选择空闲端口，`--port` / `--debug-port` 可显式指定，CI 下自动补充无沙箱参数。
+- `scripts/ci-fixtures.mjs`：CI 专用 fixture 生成器。在干净检出上写出确定性的 `github-snapshot.json` / `star-history.json` / `star-activity.json`，再调用真实预计算生成 `precomputed.json` / `directory.json` 与 `directory/index.json` / `directory/chunk-xxx.json`；拒绝覆盖超过 1 MB 的真实快照（除非显式 `--force`），支持 `--root <目录>` 写入临时副本，并输出 JSON 摘要。
+- `.github/workflows/e2e.yml`：在 ubuntu-latest 上运行上述 fixture 生成（含目录索引与块）与 `npm run browser:check`，把 `.scratch/browser-check` 的报告和截图保存为 artifact（保留 7 天）。
 - `DATA_SOURCE_AUDIT.md`：修复前的审计记录；当前行为以本 README 和实现为准。
 
 任务配置集中在 `scripts/sync-task-config.psd1`。安装器将新版任务放入专用目录，停用根目录旧任务，入口要求 `-ScheduleRevision v2`。旧任务或旧 XML 即使被重新启用，也会被入口拦截，并写入 `.scratch/scheduled-sync/retired-entry.jsonl`。新版健康检查还要求时段完全匹配、S4U 登录方式和正确入口标识；`-InteractiveOnly` 仅用于明确不需要注销运行的环境。

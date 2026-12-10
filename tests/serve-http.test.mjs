@@ -40,6 +40,9 @@ const PUBLIC_FILES = {
   'src/data/repository-state.js': 'export const mergeRepositoryRows = rows => rows;\n',
   'src/data/precomputed.json': JSON.stringify({ schemaVersion: 1, stats: { projects: 0 } }),
   'src/data/directory.json': JSON.stringify({ schemaVersion: 1, generatedAt: new Date().toISOString(), windowEnd: null, projects: DIRECTORY_PROJECTS }),
+  'src/data/directory/index.json': JSON.stringify({ schemaVersion: 1, generatedAt: new Date().toISOString(), windowEnd: null, total: 2, chunkSize: 800,
+    projectFields: [], chunks: [{ path: 'chunk-000.json', count: 2, first: 'owner/ai', last: 'owner/star' }] }),
+  'src/data/directory/chunk-000.json': JSON.stringify(DIRECTORY_PROJECTS),
 };
 
 async function startServer(t) {
@@ -54,7 +57,7 @@ async function startServer(t) {
     rmSync(root, { recursive: true, force: true });
   });
   mkdirSync(join(root, 'scripts'));
-  mkdirSync(join(root, 'src/data'), { recursive: true });
+  mkdirSync(join(root, 'src/data/directory'), { recursive: true });
   writeFileSync(join(root, 'package.json'), '{"type":"module"}');
   writeFileSync(join(root, 'scripts/serve.mjs'), readFileSync(new URL('../scripts/serve.mjs', import.meta.url)));
   for (const [file, content] of Object.entries(PUBLIC_FILES)) writeFileSync(join(root, file), content);
@@ -106,6 +109,11 @@ test('静态文件响应带 ETag、Last-Modified 与安全头', async t => {
   const precomputed = await httpRequest(port, '/src/data/precomputed.json');
   assert.equal(precomputed.status, 200);
   assert.match(precomputed.headers['content-type'], /application\/json/);
+  const index = await httpRequest(port, '/src/data/directory/index.json');
+  assert.equal(index.status, 200);
+  assert.match(index.headers['content-type'], /application\/json/);
+  const chunk = await httpRequest(port, '/src/data/directory/chunk-000.json');
+  assert.equal(chunk.status, 200);
 });
 
 test('If-None-Match 命中时返回 304 且无响应体', async t => {
@@ -150,7 +158,7 @@ test('可压缩资源按 Accept-Encoding 返回 gzip，内容一致', async t =>
 
 test('非白名单路径、脚本与 dotfile 不可读，非 GET/HEAD 返回 405', async t => {
   const { port } = await startServer(t);
-  for (const path of ['/scripts/serve.mjs', '/.git/HEAD', '/src/data/.sync.lock', '/package.json']) {
+  for (const path of ['/scripts/serve.mjs', '/.git/HEAD', '/src/data/.sync.lock', '/package.json', '/src/data/directory/notes.txt', '/src/data/directory/chunk-999.json']) {
     const response = await httpRequest(port, path);
     assert.equal(response.status, 404, path);
   }
