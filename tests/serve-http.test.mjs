@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -25,6 +25,10 @@ const PUBLIC_FILES = {
   'src/data/star-activity.js': 'export const emptyStarActivity = () => ({});\n',
   'src/data/repository-state.js': 'export const mergeRepositoryRows = rows => rows;\n',
   'src/data/precomputed.json': JSON.stringify({ schemaVersion: 1, stats: { projects: 0 } }),
+  'src/data/directory.json': JSON.stringify({ schemaVersion: 1, generatedAt: new Date().toISOString(), windowEnd: null, projects: [
+    { fullName: 'owner/star', name: 'star', stars: 50, availability: 'available', category: 'web', weekAdded: 3, activityWindowEnd: '2026-12-10T00:00:00.000Z' },
+    { fullName: 'owner/ai', name: 'ai', stars: 10, availability: 'available', category: 'ai', weekAdded: 9, activityWindowEnd: '2026-12-10T00:00:00.000Z' },
+  ] }),
 };
 
 async function startServer(t) {
@@ -43,6 +47,9 @@ async function startServer(t) {
   writeFileSync(join(root, 'package.json'), '{"type":"module"}');
   writeFileSync(join(root, 'scripts/serve.mjs'), readFileSync(new URL('../scripts/serve.mjs', import.meta.url)));
   for (const [file, content] of Object.entries(PUBLIC_FILES)) writeFileSync(join(root, file), content);
+  for (const file of readdirSync(new URL('../src/data', import.meta.url))) {
+    if (file.endsWith('.js')) writeFileSync(join(root, 'src/data', file), readFileSync(new URL('../src/data/' + file, import.meta.url)));
+  }
   child = spawn(process.execPath, ['scripts/serve.mjs'], {
     cwd: root,
     env: { ...process.env, HOST: '127.0.0.1', PORT: '0', GITHUB_PULSE_AUTOSYNC: '0' },
@@ -142,4 +149,24 @@ test('非白名单路径、脚本与 dotfile 不可读，非 GET/HEAD 返回 405
   assert.equal(head.status, 200);
   assert.equal(head.body.length, 0);
   assert.ok(Number(head.headers['content-length']) > 0);
+});
+
+test('目录分页 API：排序、筛选与参数校验', async t => {
+  const { port } = await startServer(t);
+  const first = await httpRequest(port, '/api/directory?page=1&pageSize=1');
+  assert.equal(first.status, 200);
+  const body = JSON.parse(first.body.toString('utf8'));
+  assert.equal(body.total, 2);
+  assert.equal(body.pages, 2);
+  assert.equal(body.projects.length, 1);
+  assert.equal(body.projects[0].fullName, 'owner/ai', '与页面一致：周新增优先');
+  const second = JSON.parse((await httpRequest(port, '/api/directory?page=2&pageSize=1')).body.toString('utf8'));
+  assert.equal(second.projects[0].fullName, 'owner/star');
+  const ai = JSON.parse((await httpRequest(port, '/api/directory?category=ai')).body.toString('utf8'));
+  assert.equal(ai.total, 1);
+  assert.equal(ai.projects[0].category, 'ai');
+  const search = JSON.parse((await httpRequest(port, '/api/directory?query=star')).body.toString('utf8'));
+  assert.equal(search.total, 1);
+  assert.equal((await httpRequest(port, '/api/directory?pageSize=0')).status, 400);
+  assert.equal((await httpRequest(port, '/api/directory?page=abc')).status, 400);
 });

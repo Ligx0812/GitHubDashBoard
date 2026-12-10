@@ -56,6 +56,58 @@ function notModified(request, etag, mtimeMs) {
   return false;
 }
 
+let directoryCache = null;
+async function loadDirectory() {
+  const path = resolve(root, 'src/data/directory.json');
+  const info = await stat(path);
+  if (directoryCache && directoryCache.mtimeMs === info.mtimeMs) return directoryCache.value;
+  const value = JSON.parse(await readFile(path, 'utf8'));
+  if (!Array.isArray(value.projects)) throw new Error('directory.json 结构无效');
+  directoryCache = { mtimeMs: info.mtimeMs, value };
+  return value;
+}
+function orderDirectory(projects) {
+  const end = growthWindowEnd({ projects });
+  const growth = project => end && project.activityWindowEnd === end && Number.isFinite(project.weekAdded) ? project.weekAdded : -1;
+  const stars = project => Number.isFinite(project.stars) ? project.stars : -1;
+  return projects.slice().sort((a, b) => growth(b) - growth(a) || stars(b) - stars(a) || a.fullName.localeCompare(b.fullName));
+}
+// 目录分页 API：与页面同一套排序和筛选规则，供后续精简模式按页取数。
+async function serveDirectoryApi(request, response, url) {
+  try {
+    const page = Number(url.searchParams.get('page') || '1');
+    const pageSize = Number(url.searchParams.get('pageSize') || '15');
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+      response.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return response.end(JSON.stringify({ error: 'page 必须 ≥1，pageSize 必须在 1–100' }));
+    }
+    const { growthWindowEnd, projectMatches } = await import('../src/data/github-data.js');
+    const directory = await loadDirectory();
+    const end = growthWindowEnd({ projects: directory.projects });
+    const growth = project => end && project.activityWindowEnd === end && Number.isFinite(project.weekAdded) ? project.weekAdded : -1;
+    const stars = project => Number.isFinite(project.stars) ? project.stars : -1;
+    const ordered = directory.projects.slice().sort((a, b) => growth(b) - growth(a) || stars(b) - stars(a) || a.fullName.localeCompare(b.fullName));
+    const filtered = ordered.filter(project => projectMatches(project, {
+      category: url.searchParams.get('category') || 'all', query: url.searchParams.get('query') || '',
+    }));
+    const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const current = Math.min(page, pages);
+    const start = (current - 1) * pageSize;
+    response.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+    });
+    response.end(JSON.stringify({
+      schemaVersion: 1, generatedAt: directory.generatedAt || null, windowEnd: directory.windowEnd || null,
+      total: filtered.length, page: current, pageSize, pages, projects: filtered.slice(start, start + pageSize),
+    }));
+  } catch (error) {
+    const status = error.code === 'ENOENT' ? 404 : 500;
+    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    response.end(JSON.stringify({ error: error.message }));
+  }
+}
+
 let collecting = false;
 const collectionInterval = 2 * 60 * 60 * 1000;
 async function collectIfDue() {
@@ -76,7 +128,9 @@ setInterval(collectIfDue, collectionInterval).unref();
 const server = createServer(async (request, response) => {
   try {
     if (!['GET', 'HEAD'].includes(request.method)) { response.writeHead(405); return response.end(); }
-    const name = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/+/, '') || 'index.html';
+    const requestUrl = new URL(request.url, 'http://localhost');
+    if (requestUrl.pathname === '/api/directory') return serveDirectoryApi(request, response, requestUrl);
+    const name = decodeURIComponent(requestUrl.pathname).replace(/^\/+/, '') || 'index.html';
     const path = resolve(root, name);
     if (!path.startsWith(root + sep) || !publicFiles.has(name)) { response.writeHead(404); return response.end('Not found'); }
     const info = await stat(path);

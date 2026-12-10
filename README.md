@@ -142,6 +142,7 @@ CI 在 `.github/workflows/test.yml` 中于 Linux 与 Windows 的 Node 20 / 22 / 
 - `scripts/prune-run-logs.mjs`：运行日志与覆盖日志备份的保留策略（最近 200 轮 / 14 天，覆盖备份上限 64 MB），计划任务每轮调用。
 - `src/data/pulse-store.mjs`、`scripts/pulse-store.mjs`：三个 JSON 数据集与 SQLite 工作副本之间的导入 / 导出 / 逐字节校验；`npm run store` 是命令行入口。
 - `src/data/precompute.mjs`、`scripts/precompute.mjs`：首屏预计算，把采集数据装配成只含榜单、指标、分类与业务观察的紧凑文件 `src/data/precomputed.json`，以及供精简模式使用的 `src/data/directory.json`（可用工程 + 派生字段）；`npm run precompute` 生成。
+- `serve.mjs` 另提供只读目录分页 API `GET /api/directory?page=&pageSize=&category=&query=`（与页面同一套排序/筛选，供精简模式按页取数）。
 - `scripts/status.mjs`：运行状态汇总（采集时间、覆盖率、预计算/目录年龄与体积、调度任务、健康原因）；`npm run status` 打印，`npm run status -- --write` 写入 `src/data/status.json`（本机八轮任务采集后自动刷新，本地服务按白名单提供）。
 - `scripts/browser-check.mjs`：零依赖真实浏览器验收（启动本地服务与无头 Chrome，用 CDP 检查首屏/替换/回退），`npm run browser:check`。
 - `DATA_SOURCE_AUDIT.md`：修复前的审计记录；当前行为以本 README 和实现为准。
