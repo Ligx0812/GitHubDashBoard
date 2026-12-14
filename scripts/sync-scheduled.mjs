@@ -37,7 +37,15 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
   const phases = [];
   const metadataDeadline = count => deadlineAt - Math.min(Math.max(0, (deadlineAt - now()) / 3), Math.max(120000, count * 1000));
   const noteBackoff = at => { const ms = Date.parse(at); if (Number.isFinite(ms) && ms > now()) { blockedUntil = ms; rateLimited = true; } };
-  const backfill = async stage => {
+  // 维护轮的元数据预算上限，与下面 collect 的 budget 取值保持一致。
+  const metadataCap = profile === 'full' ? Infinity : 450;
+  // 当日验收缺口的定向名单：冷却中的不选，否则会白占本轮名额。
+  const retryableMetadataTargets = state => {
+    const nowMs = now();
+    return (state?.metadataPendingRepositories || [])
+      .filter(item => !(Date.parse(item.retryAt) > nowMs)).map(item => item.fullName);
+  };
+  const backfill = async (stage, { reserve = 0 } = {}) => {
     if (remaining <= 0 || now() >= deadlineAt) return;
     if (blockedUntil > now()) {
       // 前序阶段已进入全局退避：本轮不再发请求，只记录并交给后续轮次。
@@ -46,7 +54,14 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
       phases.push(skipped); report(JSON.stringify(skipped));
       return skipped;
     }
-    const result = await fill({ maxRequests: remaining, batchSize: 500, maxRuntimeMs: deadlineAt - now(),
+    // 历史阶段不再独吞整轮预算：日界翻转那一轮历史与元数据同时告急，先到先得会让元数据拿到 0 次请求。
+    const allowance = Math.max(0, remaining - reserve);
+    if (allowance <= 0) {
+      const skipped = { stage, requests: 0, updated: 0, reason: 'budget-reserved' };
+      phases.push(skipped); report(JSON.stringify(skipped));
+      return skipped;
+    }
+    const result = await fill({ maxRequests: allowance, batchSize: 500, maxRuntimeMs: deadlineAt - now(),
       onProgress: progress => report(JSON.stringify({ stage, ...progress })),
     });
     if (result.requests > remaining) throw new Error('历史补齐超出共享预算');
@@ -78,17 +93,26 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
       report(JSON.stringify(phases.at(-1)));
     }
     initial = await backfill('history-after');
-  } else initial = await backfill('history-before');
+  } else {
+    // 给元数据留出它这一轮能真正花掉的名额（受 metadataCap 限制），其余交给历史。
+    const reserve = Math.min(retryableMetadataTargets(initialState).length, metadataCap, Math.max(0, remaining - 1));
+    initial = await backfill('history-before', { reserve });
+  }
   // 仅全局限额阻断后续阶段；个别历史失败保留缺口，但不能阻塞元数据与候选发现。
   if (profile !== 'recovery' && initial?.reason !== 'rate-limit' && !(blockedUntil > now()) && remaining > 0 && now() < deadlineAt) {
-    const admission = planCapacity(await inspect(), { budget, now: now(), historyTimes, maxNewPerRound });
+    const admissionState = await inspect();
+    const admission = planCapacity(admissionState, { budget, now: now(), historyTimes, maxNewPerRound });
     const canDiscover = profile === 'full' && admission.discoveryLimit > 0;
     const reservedRequests = Math.min(Math.max(0, remaining - 1), (admission.pending || 0) + (canDiscover ? admission.discoveryLimit : 0));
     const collectDeadline = canDiscover || initialState.pending > 0 ? metadataDeadline(canDiscover ? admission.discoveryLimit : initialState.pending) : deadlineAt;
+    // 不传名单时采集器按全局最旧排序，靠前的是三天轮转的长尾，当日验收缺口的请求效率接近于零。
+    // 只有确实存在缺口时才定向；无缺口时保持原有全量刷新行为。
+    const metadataTargets = retryableMetadataTargets(admissionState);
     const options = { ...parseArguments([]), limit: profile === 'full' ? 3000 : 300,
       discover: canDiscover, discoveryPages: 2, maxNewRepositories: canDiscover ? admission.discoveryLimit : 0,
       discoveryPriority: admission.recentDiscoveryNeeded ? 'recent' : null,
-      budget: Math.min(remaining - reservedRequests, profile === 'full' ? remaining : 450),
+      metadataNames: metadataTargets.length ? metadataTargets : null,
+      budget: Math.min(remaining - reservedRequests, metadataCap),
       translateLimit: profile === 'full' ? translateLimit : 0, harvest: canDiscover && harvest,
       deadlineAt: collectDeadline, managedHistory: true,
     };

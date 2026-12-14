@@ -210,6 +210,43 @@ test('热榜轮保留元数据上限，同时有额度补齐历史', async () =>
   assert.equal(result.requests, 400);
 });
 
+test('维护轮把当日元数据缺口作为定向名单，冷却项不占名额', async () => {
+  const current = { available: 100, pending: 0, staleWindow: false, cutoff: '2026-11-02T00:00:00.000Z',
+    metadata: { pending: 2 },
+    metadataPendingRepositories: [{ fullName: 'owner/live', retryAt: null },
+      { fullName: 'owner/cooling', retryAt: new Date(NOW + 3600000).toISOString() }] };
+  let seen;
+  await runScheduledSync({ profile: 'hot', inspect: async () => current, now: () => NOW, report: () => {},
+    fill: async () => ({ requests: 0, reason: 'complete' }),
+    collect: async options => { seen = options; return { requests: 1, exitCode: 0 }; },
+  });
+  // 不传名单时采集器按全局最旧排序，靠前的是三天轮转的长尾，当日缺口几乎不会推进。
+  assert.deepEqual(seen.metadataNames, ['owner/live']);
+});
+
+test('没有当日缺口时保持全量刷新，不强行定向到空名单', async () => {
+  const current = { available: 100, pending: 0, staleWindow: false, cutoff: '2026-11-02T00:00:00.000Z',
+    metadata: { pending: 0 }, metadataPendingRepositories: [] };
+  let seen;
+  await runScheduledSync({ profile: 'hot', inspect: async () => current, now: () => NOW, report: () => {},
+    fill: async () => ({ requests: 0, reason: 'complete' }),
+    collect: async options => { seen = options; return { requests: 1, exitCode: 0 }; },
+  });
+  assert.equal(seen.metadataNames, null);
+});
+
+test('日界轮历史阶段为元数据保留预算，不再独吞整轮额度', async () => {
+  const current = { available: 1000, pending: 900, staleWindow: false, cutoff: '2026-11-02T00:00:00.000Z',
+    metadata: { pending: 500 },
+    metadataPendingRepositories: Array.from({ length: 500 }, (_, i) => ({ fullName: `owner/r${i}`, retryAt: null })) };
+  const allowances = [];
+  await runScheduledSync({ profile: 'hot', budget: 4600, inspect: async () => current, now: () => NOW, report: () => {},
+    fill: async options => { allowances.push(options.maxRequests); return { requests: 1, reason: 'request-budget' }; },
+    collect: async () => ({ requests: 1, exitCode: 0 }),
+  });
+  assert.equal(allowances[0], 4600 - 450);   // 元数据这一轮最多能花 450，先留出来
+});
+
 test('接口要求等待重置时自动任务暂停剩余阶段', async () => {
   const result = await runScheduledSync({ report: () => {},
     fill: async () => ({ requests: 0, updated: 0, reason: 'rate-limit' }),
