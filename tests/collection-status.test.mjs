@@ -82,6 +82,30 @@ test('北京时间 08:00 切换统计日，昨天的检查点和已发布快照�
   assert.equal(after.publishedAt, checkpoint.checkedAt);
 });
 
+test('缺少调度状态时按发布快照的完整周月历史计数，周数据齐全不等于采集完成', async t => {
+  const { task, data, read } = fixture(t);
+  task('task-registration.json', schedule);
+  data('precomputed.json', { generatedAt: checkpoint.checkedAt, windowEnd: target,
+    metrics: { tracked: 120, weekKnown: 120, historyCompleteCount: 112 } });
+  const status = await read();
+  assert.equal(status.state, 'waiting');
+  assert.equal(status.completed, 112);
+  assert.equal(status.pending, 8);
+});
+
+test('旧发布快照只可使用同截止日、相同样本的月榜覆盖，无法核实时保留未知', async t => {
+  for (const [windowEnd, candidates, completed] of [[target, 120, 110], [target, 115, null], [null, 120, null], [null, null, null]]) {
+    const { data, read } = fixture(t);
+    const month = { field: 'monthAdded', windowEnd, coverage: { candidates, eligible: 110 } };
+    data('precomputed.json', { generatedAt: checkpoint.checkedAt, windowEnd: target,
+      metrics: { tracked: 120, weekKnown: 120 }, boards: candidates ? { surge: [month] } : undefined });
+    const status = await read();
+    assert.equal(status.completed, completed);
+    assert.equal(status.pending, completed === null ? null : 120 - completed);
+    assert.notEqual(status.state, 'complete');
+  }
+});
+
 test('未注册或已禁用时不预测下一轮，无数据时保留未知值', async t => {
   const { task, read } = fixture(t);
   const empty = await read();

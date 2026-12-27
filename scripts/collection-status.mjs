@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { createDashboardQuota } from './dashboard-quota.mjs';
 import { nextCollection } from './next-collection.mjs';
 import { CORE_RESERVE } from './scheduled-policy.mjs';
+import { coversLatestWindow } from '../src/data/star-activity.js';
 
 const DAY = 86400000;
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -10,6 +11,17 @@ const iso = value => Number.isFinite(Date.parse(value)) ? new Date(value).toISOS
 const parse = text => { try { return JSON.parse(text.replace(/^\uFEFF/, '')); } catch { return null; } };
 async function readJson(path) {
   try { return parse(await readFile(path, 'utf8')); } catch { return null; }
+}
+
+function publishedPending({ metrics, windowEnd, boards }) {
+  const { tracked, historyCompleteCount, weekKnown } = metrics;
+  if (!count(tracked)) return null;
+  if (count(historyCompleteCount) && historyCompleteCount <= tracked) return tracked - historyCompleteCount;
+  // 旧版快照中，完整的 30 日覆盖已包含最后 7 日。只有同一窗口和样本才能复用月榜覆盖。
+  const month = Array.isArray(boards?.surge) && boards.surge.find(board =>
+    board?.field === 'monthAdded' && board.windowEnd === windowEnd && board.coverage?.candidates === tracked);
+  const eligible = month?.coverage?.eligible;
+  return count(eligible) && count(weekKnown) && eligible <= weekKnown && weekKnown <= tracked ? tracked - eligible : null;
 }
 
 // 每次定时任务的标准输出中，只有成功保存一批之后才有带 available/pending 的事件。
@@ -53,9 +65,8 @@ export function createCollectionStatus({ root, now = Date.now, getQuota = create
     if (published?.mtime === info.mtimeMs) return published;
     const snapshot = await readJson(path);
     if (!snapshot?.metrics) return null;
-    const { tracked, weekKnown } = snapshot.metrics;
     published = { mtime: info.mtimeMs, generatedAt: iso(snapshot.generatedAt), windowEnd: iso(snapshot.windowEnd),
-      available: tracked, pending: count(weekKnown) ? tracked - weekKnown : null };
+      available: snapshot.metrics.tracked, pending: publishedPending(snapshot) };
     return published;
   }
   return async function collectionStatus() {
@@ -74,7 +85,7 @@ export function createCollectionStatus({ root, now = Date.now, getQuota = create
       .sort((a, b) => Date.parse(b.checkedAt) - Date.parse(a.checkedAt))[0] || snapshot;
     const available = count(progress?.available) ? progress.available : null;
     // 每天北京时间 08:00 切换目标。尚未得到新窗口时，不能沿用昨天的完成数。
-    const fresh = Date.parse(progress?.windowEnd) <= clock && clock - Date.parse(progress?.windowEnd) < DAY;
+    const fresh = coversLatestWindow(progress?.windowEnd, clock);
     const pending = !fresh ? available : valid(progress) ? progress.pending : null;
     const completed = count(pending) ? available - pending : null;
     const cooldown = fresh && count(progress?.cooldownPending) ? Math.min(pending, progress.cooldownPending) : null;

@@ -5,7 +5,7 @@ import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assembleSnapshot, growthWindowEnd, needsCategoryReview } from './github-data.js';
-import { summarizeStarActivity } from './star-activity.js';
+import { coversLatestWindow } from './star-activity.js';
 import { BUSINESS_VERTICALS, businessMaintenanceLabel, businessWindowLabel, selectBusinessProjects } from './business-verticals.js';
 
 export const PRECOMPUTED_FILE = 'precomputed.json';
@@ -68,9 +68,12 @@ function trimBoard(board) {
 // 与 app.js 的 renderMetrics 默认视图（全部可用工程）一致。
 function summarizeMetrics(available, windowEnd, now) {
   const week = available.filter(project => windowEnd && project.activityWindowEnd === windowEnd && Number.isFinite(project.weekAdded));
+  // 采集进度与 historyCoverage 一致，周榜仍可单独使用月历史尚未齐全的工程。
+  const historyCompleteCount = coversLatestWindow(windowEnd, now)
+    ? week.filter(project => Number.isFinite(project.monthAdded)).length : 0;
   const pushes = available.filter(project => project.pushedAt && Number.isFinite(Date.parse(project.pushedAt)));
   const recent = pushes.filter(project => now - Date.parse(project.pushedAt) >= 0 && now - Date.parse(project.pushedAt) <= 86_400_000);
-  return { tracked: available.length, pushes: pushes.length, newToday: pushes.length ? recent.length : null, weekKnown: week.length,
+  return { tracked: available.length, pushes: pushes.length, newToday: pushes.length ? recent.length : null, weekKnown: week.length, historyCompleteCount,
     weeklyStars: week.length ? week.reduce((sum, project) => sum + project.weekAdded, 0) : null };
 }
 // 与 app.js 的 directoryProjects / serve.mjs 的 orderDirectory 完全一致：
@@ -115,16 +118,23 @@ export function buildDirectoryChunks(projects, { windowEnd = null, generatedAt =
   };
 }
 
+function assembleDatasets({ snapshot: saved = {}, history = {}, starActivity = {} } = {}, now) {
+  return assembleSnapshot(Array.isArray(saved.projects) ? saved.projects : [], {
+    history, starActivity, source: saved.source || 'cached', fetchedAt: saved.fetchedAt || null,
+    coverage: saved.coverage || {}, warning: saved.warning ?? saved.warnings?.join('；') ?? null, now,
+  });
+}
+
 /**
  * 用与浏览器相同的装配函数计算首屏数据，再把项目裁剪到页面实际读取的字段。
  * datasets: { snapshot, history, starActivity }，即三个 JSON 文件解析后的对象。
  */
-export function precomputeDashboard({ snapshot: saved = {}, history = {}, starActivity = {} } = {}, { now = Date.now(), includeDirectory = false } = {}) {
-  const snapshot = assembleSnapshot(Array.isArray(saved.projects) ? saved.projects : [], {
-    history, starActivity, source: saved.source || 'cached', fetchedAt: saved.fetchedAt || null,
-    coverage: saved.coverage || {}, warning: saved.warning ?? saved.warnings?.join('；') ?? null, now,
-  });
-  const projects = snapshot.projects;
+export function precomputeDashboard(datasets, { now = Date.now(), includeDirectory = false } = {}) {
+  return dashboardFromSnapshot(assembleDatasets(datasets, now), includeDirectory);
+}
+
+function dashboardFromSnapshot(snapshot, includeDirectory) {
+  const { projects, now } = snapshot;
   const windowEnd = growthWindowEnd(snapshot);
   const available = projects.filter(project => project.availability === 'available');
   const directory = includeDirectory ? { schemaVersion: SCHEMA_VERSION, generatedAt: new Date(now).toISOString(), windowEnd, projects: trimList(available), projectFields: [...PROJECT_FIELDS] } : null;
@@ -198,40 +208,42 @@ export async function loadDatasetsFromStore({ root = ROOT } = {}) {
   }
 }
 
-// 只比较可排名的实际观测。文件修改时间、最近尝试时间都可能比最后成功的星史新。
-function rankingFreshness({ snapshot, starActivity }, now) {
-  let cutoff = 0, sampledAt = 0;
+// 与榜单共用身份归一、收录范围和共同截止日。保留装配结果供发布复用。
+function rankingCandidate(datasets, now) {
+  const snapshot = assembleDatasets(datasets, now);
+  const windowEnd = growthWindowEnd(snapshot);
+  let sampledAt = 0;
   for (const project of snapshot.projects) {
-    if (project.availability !== 'available') continue;
-    const record = starActivity.repositories?.[project.fullName];
-    if (!record) continue;
-    const data = summarizeStarActivity(record, { now, createdAt: project.createdAt });
-    if (!Number.isFinite(data.weekAdded) && !Number.isFinite(data.monthAdded)) continue;
-    const end = Date.parse(data.activityWindowEnd);
-    if (end < cutoff) continue;
-    const fetched = Date.parse(data.activityFetchedAt);
-    sampledAt = end > cutoff ? fetched : Math.max(sampledAt, fetched);
-    cutoff = end;
+    if (project.availability !== 'available' || project.activityWindowEnd !== windowEnd) continue;
+    if (!Number.isFinite(project.weekAdded) && !Number.isFinite(project.monthAdded)) continue;
+    sampledAt = Math.max(sampledAt, Date.parse(project.activityFetchedAt));
   }
-  return { cutoff, sampledAt, metadata: Date.parse(snapshot.fetchedAt) || 0 };
+  return { datasets, snapshot, cutoff: sampledAt ? Date.parse(windowEnd) : 0,
+    sampledAt, metadata: Date.parse(snapshot.lastUpdated) || 0 };
 }
 
 /** auto 整套选择数据源，避免把一个来源的仓库身份和另一个来源的历史混用。 */
-export async function loadDatasets({ root = ROOT, source = 'auto', now = Date.now() } = {}) {
+async function selectDatasets({ root = ROOT, source = 'auto', now = Date.now() } = {}) {
   if (!['auto', 'db', 'json'].includes(source)) throw new Error(`未知数据源: ${source}`);
-  if (source === 'json') return loadDatasetsFromJson({ root });
-  if (source === 'db') return loadDatasetsFromStore({ root });
+  if (source === 'json') return { datasets: await loadDatasetsFromJson({ root }) };
+  if (source === 'db') return { datasets: await loadDatasetsFromStore({ root }) };
   const { defaultDbPath } = await import('./pulse-store.mjs');
   let db, json;
-  try { await stat(defaultDbPath(resolve(root))); db = await loadDatasetsFromStore({ root }); }
-  catch { return loadDatasetsFromJson({ root }); }
-  try { json = await loadDatasetsFromJson({ root }); }
-  catch { return db; }
-  if (!Array.isArray(json.snapshot?.projects) || !json.starActivity?.repositories) return db;
-  const a = rankingFreshness(json, now);
-  const b = rankingFreshness(db, now);
-  const difference = a.cutoff - b.cutoff || a.sampledAt - b.sampledAt || a.metadata - b.metadata;
+  try {
+    await stat(defaultDbPath(resolve(root)));
+    db = rankingCandidate(await loadDatasetsFromStore({ root }), now);
+  } catch { return { datasets: await loadDatasetsFromJson({ root }) }; }
+  try {
+    const datasets = await loadDatasetsFromJson({ root });
+    if (!Array.isArray(datasets.snapshot?.projects) || !datasets.starActivity?.repositories) return db;
+    json = rankingCandidate(datasets, now);
+  } catch { return db; }
+  const difference = json.cutoff - db.cutoff || json.sampledAt - db.sampledAt || json.metadata - db.metadata;
   return difference > 0 ? json : db;
+}
+
+export async function loadDatasets(options) {
+  return (await selectDatasets(options)).datasets;
 }
 
 async function writeFileAtomic(path, text) {
@@ -269,8 +281,8 @@ async function removeStaleChunks(directory, keep) {
  * dry-run 只计算与报告，不写也不删任何文件。
  */
 export async function writePrecomputed({ root = ROOT, source = 'auto', out = null, now = Date.now(), dryRun = false, chunkSize = DIRECTORY_CHUNK_SIZE, categoryReview = false } = {}) {
-  const datasets = await loadDatasets({ root, source, now });
-  const data = precomputeDashboard(datasets, { now, includeDirectory: true });
+  const { datasets, snapshot } = await selectDatasets({ root, source, now });
+  const data = dashboardFromSnapshot(snapshot ?? assembleDatasets(datasets, now), true);
   const { directory, ...precomputed } = data;
   if (categoryReview) directory.categoryReview = true;
   const text = `${JSON.stringify(precomputed, null, 2)}\n`;

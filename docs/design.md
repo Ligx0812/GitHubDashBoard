@@ -201,7 +201,8 @@ status:
 `src/data/precompute.mjs` 复用浏览器同一份 `assembleSnapshot` 与选择函数，把装配结果裁剪为页面实际读取的字段，输出 `src/data/precomputed.json`：指标、分类计数、7/30 日飙升榜、3/7/30 日新建榜、近三年年度榜、商机 Top10 与两个业务观察面板；同时输出 `directory.json`（全部可用工程 + `weekAdded`/`activityWindowEnd` 等派生字段），以及静态分块模式使用的目录索引与块。要点：
 
 - 同一份装配函数保证预计算与页面现算结果一致；测试逐项对比榜单、指标、分类、业务计数与裁剪后的字段值。
-- 常规任务与覆盖守护都从采集器发布的三份 JSON 生成榜单。手动预计算的 `auto` 模式可读两套数据时，优先选择有效增星窗口更新的一套，截止时间相同时依次比较该窗口的实际采样时间、仓库快照时间，完全相同则使用 SQLite。预计算只读数据库，不混合不同来源的快照和历史。
+- 常规任务与覆盖守护都从采集器发布的三份 JSON 生成榜单。手动预计算的 `auto` 模式按榜单的身份匹配、排除规则和收录范围装配候选数据。两套数据均可读时，优先选择有效增星窗口更新的一套，截止时间相同时依次比较该窗口的实际采样时间、仓库快照时间，完全相同则使用 SQLite。预计算只读数据库，不混合不同来源的快照和历史。
+- `metrics.weekKnown` 统计周榜可排名数。`metrics.historyCompleteCount` 只统计最新共同窗口中 7 日和 30 日增星都已知的工程，供缺少调度状态时计算采集进度。旧版快照须有相同截止日和样本数的月榜覆盖才能推算，否则显示进度未知。
 - 状态检查会对照最近一轮采集的榜单覆盖记录。当期飙升榜已有可排名工程时，首屏或目录的统计截止时间缺失、落后都会报告异常。首次部署还没有可用历史时允许空窗口。
 - 目录块按页面的 `directoryProjects` 顺序切分：仅当 `activityWindowEnd === windowEnd` 且 `weekAdded` 有限时按该周新增降序，其余按总 Stars 降序，最后按 `fullName` 升序；`windowEnd` 与 `precomputed.json` 使用同一个共同截止日。每块 800 个工程，`directory/index.json` 记录 `{schemaVersion, generatedAt, windowEnd, total, chunkSize, projectFields, chunks:[{path, count, first, last}]}`，块文件是目录工程数组，字段与 `directory.json` 完全一致。工程变少导致旧块多余时，预计算会删除索引不再引用的 `chunk-xxx.json`；`--dry-run` 只计算与报告，不写也不删文件。
 - 页面启动时优先读取 `precomputed.json` 渲染首屏，然后按可用性回退：本地 API 可用时进入服务端精简模式（`/api/boards` + `/api/directory`）；纯静态部署进入静态分块精简模式（static-lite，只取索引 + 第 1 页所需块，翻页只补目标页跨越的块，首屏后以低并发后台补齐其余块供搜索/领域筛选使用；当前页筛选在已加载的全部分块上按页面原有判据过滤）；索引/块缺失、过期、损坏时回退目录文件精简模式（加载 `directory.json`）；仍失败才回退 45 MB 全量 JSON。手动“刷新数据”始终进入完整模式。静态分块模式的筛选只作用于目录，榜单、业务面板与指标保持全局预计算视图，`#dataStatus` 会说明这一点。

@@ -10,6 +10,8 @@ import { assembleSnapshot, growthWindowEnd, CATEGORY_VERSION } from '../src/data
 import { selectBusinessProjects, BUSINESS_VERTICALS } from '../src/data/business-verticals.js';
 import { DIRECTORY_CHUNK_SIZE, PROJECT_FIELDS, buildDirectoryChunks, isPrecomputedFresh, loadDatasets, orderDirectoryProjects, precomputeDashboard, writePrecomputed } from '../src/data/precompute.mjs';
 import { openPulseStore } from '../src/data/pulse-store.mjs';
+import { EXCLUDED_REPOSITORIES } from '../src/data/repository-exclusions.js';
+import { historyCoverage } from '../scripts/fill-star-history.mjs';
 
 const require = createRequire(import.meta.url);
 let sqliteAvailable = true;
@@ -86,6 +88,24 @@ test('预计算榜单、指标与分类和浏览器装配结果一致', () => {
     expected.yearlyTop30.map(board => board.projects.map(p => p.fullName)));
   assert.deepEqual(data.boards.opportunity.map(p => p.fullName), expected.opportunityTop10.map(p => p.fullName));
   assert.ok(data.boards.newGrowth.some(board => board.projects.length > 0), '样例应能产生非空新建榜');
+});
+
+test('发布的采集完成数与采集器一致，排除缺月历史、不同截止日和已过期窗口', () => {
+  const datasets = fixture();
+  const { projects } = datasets.snapshot;
+  const { repositories } = datasets.starActivity;
+  // 老仓库只有两周完整记录，新仓库的创建前日期仍能按规则补零。
+  repositories['test/old-fast'].weeks = repositories['test/old-fast'].weeks.slice(1, 3);
+  const older = repositories['test/new-0'];
+  older.weeks.shift();
+  older.fetchedAt = iso(END - DAY);
+  for (const now of [NOW, NOW + DAY]) {
+    const { metrics } = precomputeDashboard(datasets, { now });
+    const { report } = historyCoverage(projects, datasets.starActivity, now);
+    assert.equal(metrics.weekKnown, projects.length - 1);
+    assert.equal(metrics.historyCompleteCount, now === NOW ? projects.length - 2 : 0);
+    assert.equal(metrics.historyCompleteCount, report.available - report.pending);
+  }
 });
 
 test('预计算项目只保留页面读取的字段，且值与装配结果一致', () => {
@@ -298,6 +318,45 @@ test('陈旧 SQLite 不能让已采集的五个增星榜变空，自动预计算
   try { updated.saveActivity(fresh.starActivity); } finally { updated.close(); }
   writeFixture(dir, stale);
   assert.equal((await loadDatasets({ root, now: NOW })).source, 'sqlite', '旧 JSON 也不能盖过新数据库');
+});
+
+test('自动选源只比较实际装配后可排名的历史，接受改名前的有效别名', { skip: skipSqlite }, async t => {
+  const root = tempRoot(t);
+  const dir = join(root, 'src/data');
+  const db = fixture();
+  for (const record of Object.values(db.starActivity.repositories)) record.fetchedAt = iso(NOW - 60000);
+  writeFixture(dir, db);
+  const store = await openPulseStore({ root });
+  try { await store.importJson(); } finally { store.close(); }
+
+  const row = project('current', 120, { githubId: 42 });
+  const record = { ...activity(row), githubId: row.githubId };
+  const save = (current, key = current.fullName) => writeFixture(dir, {
+    snapshot: { projects: [current], fetchedAt: iso(NOW) }, history: {},
+    starActivity: { repositories: { [key]: record } },
+  });
+  for (const invalid of [
+    { githubId: 43 }, { fullName: EXCLUDED_REPOSITORIES[0].fullName },
+    { createdAt: iso(END - 1500 * DAY) }, { fetchedAt: null },
+  ]) {
+    save({ ...row, ...invalid });
+    assert.equal((await loadDatasets({ root, now: NOW })).source, 'sqlite', JSON.stringify(invalid));
+  }
+
+  // 只有一条新观测使用另一个统计日界，实际发布时它不会进入周榜或月榜。
+  const mixed = fixture();
+  for (const item of Object.values(mixed.starActivity.repositories)) item.fetchedAt = iso(NOW - 120000);
+  const outlier = mixed.starActivity.repositories['test/old-fast'];
+  outlier.fetchedAt = iso(NOW);
+  for (const week of outlier.weeks) week.week += 6 * 3600;
+  writeFixture(dir, mixed);
+  assert.equal((await loadDatasets({ root, now: NOW })).source, 'sqlite');
+
+  save({ ...row, repositoryAliases: ['test/previous'] }, 'test/previous');
+  const result = await writePrecomputed({ root, now: NOW });
+  assert.equal(result.source, 'json');
+  const published = JSON.parse(readFileSync(result.path, 'utf8'));
+  assert.deepEqual(published.boards.surge[0].projects.map(p => p.fullName), [row.fullName]);
 });
 
 test('预计算新鲜度：过期生成时间或过旧统计日界不可用于首屏', () => {
