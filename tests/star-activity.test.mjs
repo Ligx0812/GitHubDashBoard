@@ -11,6 +11,25 @@ const record = (value = 3, extra = {}) => ({ source: 'github-star-history', fetc
 const project = (fullName = 'a/repo', extra = {}) => ({ fullName, availability: 'available', stars: 999, fetchedAt: new Date(NOW).toISOString(), createdAt: '2024-01-01T00:00:00Z', ...extra });
 const ok = body => new Response(JSON.stringify(body), { status: 200 });
 
+test('历史补齐在成功、404、无效响应中均遵守实时保留额度，再次运行仍等待重置', async () => {
+  const reset = NOW + 1500000;
+  for (const [body, status] of [[weeks(), 200], [{}, 404], [[], 200]]) {
+    let calls = 0;
+    const settings = { now: () => NOW, quotaReserve: 100, token: 'test', fetchImpl: async () => {
+      calls++;
+      return new Response(JSON.stringify(body), { status, headers: {
+        'x-ratelimit-remaining': '100', 'x-ratelimit-reset': String(reset / 1000),
+      } });
+    } };
+    const rows = [project('a/one'), project('a/two')];
+    const saved = await refreshStarActivity(rows, undefined, settings);
+    assert.equal(calls, 1);
+    assert.equal(Date.parse(saved.status.retryAfter), reset);
+    await refreshStarActivity(rows, saved, settings);
+    assert.equal(calls, 1);
+  }
+});
+
 test('Sunday rollover accepts a completed previous week without requiring an empty new-week row', async () => {
   const sunday = Date.parse('2026-10-25T02:00:00Z');
   const priorWeek = Date.parse('2026-10-18T00:00:00Z');

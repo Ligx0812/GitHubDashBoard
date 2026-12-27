@@ -23,6 +23,52 @@ test('同 GitHub ID 的改名按最新观察折叠并保留本地注解', () => 
   assert.equal(before[0].fullName, 'owner/old');
 });
 
+test('实时合并保留同一身份的七个北京时间自然日内推送，同名新仓库独立记录', () => {
+  const now = Date.parse('2026-10-28T12:00:00Z');
+  const before = { projects: [row('owner/old', 10, oldAt, {
+    pushedAt: '2026-10-26T11:00:00Z',
+    pushHistory: ['2026-10-26T03:00:00Z', '2026-10-25T15:59:59Z', '2026-10-21T16:00:00Z',
+      '2026-10-21T15:59:59Z', '2026-10-27T09:00:00Z'],
+  })] };
+  const next = { projects: [
+    row('owner/new', 10, newAt, { pushedAt: '2026-10-28T01:30:00Z',
+      pushHistory: ['2026-10-27T15:59:59Z', '2026-10-27T16:00:00Z', '2026-10-29T00:00:00Z'] }),
+    row('owner/old', 20, newAt, { pushedAt: '2026-10-27T18:00:00Z' }),
+  ] };
+  const original = structuredClone(before);
+  for (const [a, b] of [[before, next], [next, before]]) {
+    const merged = mergeRepositoryStates(a, b, { now });
+    const renamed = merged.projects.find(project => project.githubId === 10);
+    assert.equal(renamed.fullName, 'owner/new');
+    assert.equal(renamed.pushedAt, '2026-10-28T01:30:00Z');
+    assert.deepEqual(renamed.pushHistory, [
+      '2026-10-28T01:30:00.000Z', '2026-10-27T15:59:59.000Z', '2026-10-26T11:00:00.000Z',
+      '2026-10-25T15:59:59.000Z', '2026-10-21T16:00:00.000Z',
+    ]);
+    const reused = merged.projects.find(project => project.githubId === 20);
+    assert.equal(reused.pushedAt, '2026-10-27T18:00:00Z');
+    assert.equal(reused.pushHistory, undefined);
+  }
+  assert.deepEqual(before, original);
+});
+
+test('新采样缺少推送字段时不会把旧候选或采样之后的推送升格为已核验记录', () => {
+  const now = Date.parse(newAt);
+  const name = 'owner/previous';
+  for (const prior of [
+    row(name, 10, null, { pushedAt: oldAt, pushHistory: [oldAt] }),
+    row(name, 10, oldAt, { availability: 'unverified', pushedAt: oldAt, pushHistory: [oldAt] }),
+    row(name, 10, oldAt, { pushedAt: '2026-10-27T08:00:00Z', pushHistory: ['2026-10-27T08:00:00Z'] }),
+  ]) {
+    const [merged] = mergeRepositoryRows([prior], [row(name, 10, newAt)], { now });
+    assert.equal(merged.pushHistory, undefined);
+    assert.equal(merged.pushedAt, undefined);
+  }
+  const skewed = row(name, 10, oldAt, { pushedAt: '2026-10-26T12:00:03Z' });
+  const [merged] = mergeRepositoryRows([skewed], [row(name, 10, newAt)], { now });
+  assert.equal(merged.pushedAt, skewed.pushedAt);
+});
+
 test('较旧 API 结果不会复活已确认不可访问的仓库', () => {
   const unavailable = row('owner/repo', 10, oldAt, { availability: 'unavailable', lastAttemptAt: newAt });
   const result = mergeRepositoryRows([unavailable], [row('owner/repo', 10, '2026-10-27T12:00:00Z')]);

@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readdirSync, utimesSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { pruneRunLogs } from '../scripts/prune-run-logs.mjs';
+import { pruneRunLogs, RUN_LOG } from '../scripts/prune-run-logs.mjs';
+
+test('分类补齐随采集日志清理，保留非采集文件', () => {
+  assert.ok(RUN_LOG.test('2026-12-27-123456-watch-readme-categories-error.log'));
+  assert.ok(RUN_LOG.test('2026-12-27-123456-readme-categories.log'));
+  assert.ok(!RUN_LOG.test('readme-categories.log'));
+});
 
 const DAY_MS = 86_400_000;
 

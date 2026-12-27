@@ -24,6 +24,65 @@ function seed(root, { stale = false } = {}) {
   }
 }
 
+function recordCoverage(root, completion) {
+  const path = join(root, '.scratch/scheduled-sync');
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, 'latest-status.json'), JSON.stringify({ status: 'partial', completion }));
+}
+
+function setWindow(root, file, windowEnd) {
+  writeFileSync(join(root, 'src/data', file + '.json'), JSON.stringify({ generatedAt: iso(NOW - 60_000), windowEnd }));
+}
+
+test('协调器已取得当期飙升榜数据，刚生成的预计算与目录仍缺少日界时不应健康', async t => {
+  const root = workspace(t);
+  seed(root);
+  const cutoff = '2026-12-10T00:00:00Z';
+  recordCoverage(root, { cutoff, boards: [{ id: 'surgeWeek', eligible: 4065, windowEnd: cutoff }] });
+  setWindow(root, 'precomputed', null);
+  setWindow(root, 'directory', null);
+  const status = await buildStatus({ root, now: NOW });
+  assert.equal(status.healthy, false);
+  assert.deepEqual(status.reasons, ['missing-precomputed-window', 'missing-directory-window']);
+});
+
+test('分别检测两个文件的日界滞后，等价时刻或更近的窗口通过', async t => {
+  const root = workspace(t);
+  seed(root);
+  const cutoff = '2026-12-10T00:00:00Z';
+  recordCoverage(root, { cutoff, boards: [
+    { id: 'surgeWeek', eligible: 0, windowEnd: cutoff },
+    { id: 'surgeMonth', eligible: 1, windowEnd: '2026-12-10T08:00:00+08:00' },
+  ] });
+  for (const file of ['directory', 'precomputed']) {
+    setWindow(root, file, '2026-12-09T00:00:00Z');
+    const status = await buildStatus({ root, now: NOW });
+    assert.deepEqual(status.reasons, ['lagging-' + file + '-window']);
+    setWindow(root, file, iso(Date.parse(cutoff)));
+  }
+  assert.equal((await buildStatus({ root, now: NOW })).healthy, true);
+});
+
+test('没有当期同一日界的有效飙升榜记录时允许空窗口', async t => {
+  const root = workspace(t);
+  seed(root);
+  setWindow(root, 'precomputed', null);
+  setWindow(root, 'directory', null);
+  const cutoff = '2026-12-10T00:00:00Z';
+  const board = { id: 'surgeWeek', eligible: 1, windowEnd: cutoff };
+  for (const completion of [
+    null,
+    { cutoff, boards: [] },
+    { cutoff, boards: [{ ...board, eligible: 0 }, { ...board, id: 'weekly' }] },
+    { cutoff, boards: [{ ...board, windowEnd: '2026-12-09T00:00:00Z' }] },
+    { cutoff, staleWindow: true, boards: [board] },
+    ...[iso(NOW - 86400000), iso(NOW + 1), 'invalid'].map(end => ({ cutoff: end, boards: [{ ...board, windowEnd: end }] })),
+  ]) {
+    recordCoverage(root, completion);
+    assert.deepEqual((await buildStatus({ root, now: NOW })).reasons, [], JSON.stringify(completion));
+  }
+});
+
 test('健康状态：数据、预计算与目录都新鲜', async t => {
   const root = workspace(t);
   seed(root);

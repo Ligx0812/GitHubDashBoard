@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 // 以及 `coverage.jsonl.prev` 这一份覆盖日志备份；任务定义、状态、日档和 jsonl 证据一律不动。
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_DIR = join(ROOT, '.scratch/scheduled-sync');
-export const RUN_LOG = /^\d{4}-\d{2}-\d{2}-\d{6}(?:-watch)?(?:-error)?\.log$/;
+export const RUN_LOG = /^\d{4}-\d{2}-\d{2}-\d{6}(?:-watch)?(?:-readme-categories)?(?:-error)?\.log$/;
 export const DEFAULT_KEEP_RUNS = 200;
 export const DEFAULT_MAX_AGE_DAYS = 14;
 export const DEFAULT_COVERAGE_BACKUP_MAX_MB = 64;

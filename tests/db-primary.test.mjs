@@ -16,7 +16,7 @@ const skip = sqliteAvailable ? false : 'node:sqlite 需要 Node 22.13+';
 // 采集器的真实入口固定以脚本所在仓库为根，所以把入口和它依赖的模块复制到临时仓库，
 // 用假 fetch 注入，不发真实网络请求。
 const COPIED_SCRIPTS = ['sync-github-data.mjs', 'manifest.mjs'];
-const COPIED_DATA = ['github-data.js', 'star-activity.js', 'history.js', 'repository-state.js',
+const COPIED_DATA = ['github-data.js', 'star-activity.js', 'history.js', 'repository-state.js', 'push-activity.js',
   'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js', 'pulse-store.mjs'];
 
 function fixture(t) {

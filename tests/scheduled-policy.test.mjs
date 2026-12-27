@@ -1,49 +1,130 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { planCapacity, coverageCompletion } from '../scripts/scheduled-policy.mjs';
-import { runScheduledSync } from '../scripts/sync-scheduled.mjs';
+import { readCoreQuota, runScheduledSync } from '../scripts/sync-scheduled.mjs';
 
-const NOW = Date.parse('2026-11-09T02:16:00Z');
+const NOW = Date.parse('2026-11-09T07:41:00Z');
 const state = overrides => ({ available: 10342, pending: 0, staleWindow: false, cutoff: '2026-11-09T00:00:00.000Z', ...overrides });
 
-test('双轴维护需求：一次完整历史刷新加一次元数据验收，超出三个窗口的日预算', () => {
+test('额度探测只读已认证账户的 core 数据，缺失或不合理的余额须拒绝', async () => {
+  const check = core => readCoreQuota({ token: 'fixture', fetchImpl: async (url, options) => {
+    assert.equal(url, 'https://api.github.com/rate_limit');
+    assert.equal(options.headers.Authorization, 'Bearer fixture');
+    return Response.json({ resources: { core, search: { remaining: 9 } } });
+  } });
+  const quota = { remaining: 4100, reset: NOW / 1000, limit: 5000 };
+  assert.deepEqual(await check(quota), { remaining: 4100, resetAt: new Date(NOW).toISOString(), limit: 5000 });
+  await assert.rejects(check(null), /额度信息无效/);
+  await assert.rejects(check({ ...quota, remaining: 5100 }), /额度信息无效/);
+});
+
+test('13741 个工程跨四个共享额度窗口接力，每次留余量且不采重复历史', async () => {
+  const available = 13741;
+  let pending = available;
+  const counts = [];
+  for (const [index, remaining] of [5000, 4100, 2500, 4100].entries()) {
+    const now = Date.parse('2026-11-09T00:05:00Z') + index * 65 * 60000;
+    const result = await runScheduledSync({ budget: 9000, now: () => now, report: () => {},
+      inspect: async () => state({ available, pending, extraMetadataPendingRepositories: [] }),
+      readQuota: async () => ({ remaining, resetAt: new Date(now + 3600000).toISOString() }),
+      fill: async ({ maxRequests }) => {
+        const requests = Math.min(maxRequests, pending);
+        pending -= requests;
+        return { requests, updated: requests, reason: pending ? 'request-budget' : 'complete' };
+      },
+      collect: async () => assert.fail('无待更新元数据'),
+    });
+    assert.ok(result.requests <= Math.min(4600, remaining - 100));
+    assert.equal(result.capacityAfter.effectiveBudget, result.effectiveBudget - result.requests);
+    assert.equal(result.coverageComplete, index === 3);
+    counts.push(result.requests);
+  }
+  assert.deepEqual(counts, [4600, 4000, 2400, 2741]);
+  assert.equal(pending, 0);
+});
+
+test('轮前查询剩余额度，实时缩减预算，预检失败时不盲发请求', async () => {
+  const inputs = [];
+  for (const remaining of [250, 90, null]) {
+    const result = await runScheduledSync({ inspect: async () => state({pending: 9000}), now: () => NOW, report: () => {},
+      readQuota: async () => {
+        if (remaining === null) throw new Error('offline');
+        return { remaining, resetAt: new Date(NOW + 600000).toISOString() };
+      },
+      fill: async options => {
+        inputs.push([options.maxRequests,options.quotaReserve]);
+        return { requests: options.maxRequests, reason: 'request-budget' };
+      },
+      collect: async () => assert.fail('无可用余量不应采元数据'),
+    });
+    assert.equal(result.requests, remaining === 250 ? 150 : 0);
+    assert.equal(result.capacityAfter.effectiveBudget, 0);
+    if (remaining !== 250) assert.equal(result.status, 'blocked');
+  }
+  assert.deepEqual(inputs, [[150,100]]);
+});
+
+test('全量历史积压时主任务和补偿都优先补历史，不为每个缺口重复拉元数据', async () => {
+  const backlog = state({ pending: 9676, retryablePending: 9638, metadata: {pending: 3139},
+    metadataPendingRepositories: [{fullName:'a/priority'}], pendingRepositories: [{fullName:'a/normal'}] });
+  for (const profile of ['hot','recovery']) {
+    const result = await runScheduledSync({ profile, inspect: async () => backlog, now: () => NOW, report: () => {},
+      fill: async options => { assert.equal(options.maxRequests, 4600); return {requests: 4600, reason:'request-budget'}; },
+      collect: async () => assert.fail('增星额度不能被重复的元数据请求占用'),
+    });
+    assert.equal(result.requests, 4600);
+  }
+});
+
+test('补偿元数据收到限流后不再启动增星请求', async () => {
+  const current = state({pending: 1,metadata: {pending: 1},metadataPendingRepositories: [{fullName:'a/one'}]});
+  const result = await runScheduledSync({profile:'recovery',inspect: async () => current, now: () => NOW, report: () => {},
+    collect: async options => {
+      assert.equal(options.coreReserve, 100);
+      return {requests: 1, retryAfter: new Date(NOW+600000).toISOString()};
+    },
+    fill: async () => assert.fail('元数据阶段已限流'),
+  });
+  assert.equal(result.status,'blocked');
+  assert.equal(result.requests,1);
+});
+
+test('全量增星和元数据的维护预算按北京时间八个窗口计算', () => {
   const p = planCapacity(state(), { now: NOW });
-  assert.equal(p.historyWindows, 3);
-  assert.equal(p.capacity, 13800);
+  assert.equal(p.historyWindows, 8);
+  assert.equal(p.capacity, 36800);
   assert.equal(p.demand, 22753);          // ceil(10342 × 2 × 1.1)，历史与元数据两个轴
-  assert.equal(p.requiredWindows, 5);     // 3 窗口的日预算不足
+  assert.equal(p.requiredWindows, 5);
   assert.equal(p.discoveryLimit, 250);
-  assert.equal(p.capacityStatus, 'insufficient');
+  assert.equal(p.capacityStatus, 'sufficient');
   assert.equal(p.finalHistoryRound, true);
 });
 
-test('分层后双轴需求回到三窗口容量以内', () => {
-  // 11,121 个样本里只有约 2,095 个需要每天补齐，其余按 3 天轮转。
-  const tiered = planCapacity(state({ available: 11121, required: 2095, rotating: 3009, pending: 0 }), { now: NOW });
-  assert.equal(tiered.required, 2095);
-  assert.equal(tiered.rotating, 3009);
-  assert.equal(tiered.demand, 11229);          // ceil((2095 + 3009) × 2 × 1.1)
-  assert.equal(tiered.capacityStatus, 'sufficient');
-  assert.equal(tiered.requiredWindows, 3);
-  assert.equal(tiered.toleratedPending, 20);   // 1% 基准改为每日必需集合
+test('旧三天轮转状态也按全部可用工程预算，三轮不足以安全完成每日全量增星', () => {
+  const full = planCapacity(state({ available: 13741, required: 3666, rotating: 2929, pending: 9676 }), { now: NOW });
+  assert.equal(full.required, 13741);
+  assert.equal(full.historyWindowsNeeded, 4);
+  assert.equal(full.requiredWindows, 7);
+  assert.equal(full.capacityStatus, 'sufficient');
+  assert.equal(full.toleratedPending, 137);
 });
 
 test('今天能不能收齐：两个轴的剩余工作一起跟剩余窗口容量比较', () => {
   const tight = planCapacity(state({ pending: 3000, metadata: { pending: 3000 } }), { now: NOW });
   assert.equal(tight.remainingWork, 6000);
-  assert.equal(tight.remainingCapacity, 4600);   // 10:16 已无后续维护窗口
+  assert.equal(tight.remainingCapacity, 4600);
   assert.equal(tight.canFinishToday, false);
   const roomy = planCapacity(state({ pending: 100, metadata: { pending: 100 } }), { now: Date.parse('2026-11-09T00:10:00Z') });
   assert.equal(roomy.remainingWork, 200);
-  assert.equal(roomy.remainingCapacity, 13800);  // 08:10 时还剩三个窗口
+  assert.equal(roomy.remainingCapacity, 36800);
   assert.equal(roomy.canFinishToday, true);
 });
 
-test('历史积压超过1%时不再扩大样本，样本规模不再由三窗口记账封顶', () => {
+test('历史积压超过1%时暂停扩样，其余按可用额度判断', () => {
   assert.equal(planCapacity(state({ pending: 200 }), { now: NOW }).discoveryLimit, 0);
   // 超过名义容量只影响维护 SLO 判定，扩样闸门改由真实空闲额度决定，不再永久归零。
-  const over = planCapacity(state({ available: 13000 }), { now: NOW });
-  assert.equal(over.requiredWindows, 7);
+  const over = planCapacity(state({ available: 18000 }), { now: NOW });
+  assert.equal(over.requiredWindows, 9);
   assert.equal(over.capacityStatus, 'insufficient');
   assert.equal(over.headroom, 4600);
   assert.equal(over.discoveryLimit, 250);
@@ -72,11 +153,11 @@ test('冷却项不阻塞覆盖完成，也不再挡住发现闸门', () => {
 });
 
 test('容量预检只作预警，不再否决 complete', async () => {
-  const current = state({ available: 13000, pending: 0 });
+  const current = state({ available: 18000, pending: 0 });
   const r = await runScheduledSync({ now: () => NOW, inspect: async () => current, report: () => {},
     fill: async () => ({ requests: 0, reason: 'complete', after: current }),
     collect: async () => ({ requests: 0, exitCode: 0 }) });
-  assert.equal(r.capacityAfter.capacityStatus, 'insufficient');  // 双轴口径下长期不足
+  assert.equal(r.capacityAfter.capacityStatus, 'insufficient');
   assert.equal(r.status, 'complete');                            // 但验收已完成，不能因此判 partial
 });
 

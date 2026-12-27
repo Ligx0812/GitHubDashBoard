@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fillStarHistory, historyTiers, rotationSlot } from '../scripts/fill-star-history.mjs';
+import { fillStarHistory, historyTiers, inspectHistoryState } from '../scripts/fill-star-history.mjs';
 import { runScheduledSync as runScheduled } from '../scripts/sync-scheduled.mjs';
 
 const NOW = Date.parse('2026-11-02T00:13:00Z');
@@ -83,7 +83,7 @@ test('元数据阶段撞上全局限额后，本轮不再发历史请求并记�
   assert.ok(Date.parse(result.blockedUntil) > now);
 });
 
-test('每日必需集合按榜单相关性分层，历史未知的工程必须留在其中', () => {
+test('所有工程每日都需增星历史，元数据只要求新建、活跃和历史未知的工程', () => {
   const now = Date.parse('2026-11-02T00:00:00Z');
   const base = { activityWindowEnd: '2026-11-02T00:00:00.000Z', monthAdded: 1, weekAdded: 0, prevWeekAdded: 0 };
   const rows = [
@@ -92,42 +92,131 @@ test('每日必需集合按榜单相关性分层，历史未知的工程必须�
     { ...base, fullName: 'a/new', createdAt: '2026-10-20T00:00:00Z' },
     { ...base, fullName: 'a/unknown', createdAt: '2020-01-01T00:00:00Z', weekAdded: null, activityWindowEnd: null },
   ];
-  const { daily, rotating } = historyTiers(rows, now);
-  assert.deepEqual(daily.map(p => p.fullName).sort(), ['a/hot', 'a/new', 'a/unknown']);
-  assert.ok(rotating.every(p => !daily.includes(p)));   // 两个集合互斥
+  const { daily, priority } = historyTiers(rows, now);
+  assert.deepEqual(daily, rows);
+  assert.deepEqual(priority.map(p => p.fullName).sort(), ['a/hot', 'a/new', 'a/unknown']);
 });
 
-test('长尾按三天分区轮转，任一天约轮三分之一且三天全覆盖', () => {
-  const names = Array.from({ length: 300 }, (_, i) => `tail/repo-${i}`);
-  for (const day of [100, 101, 102]) {
-    const bucket = names.filter(name => rotationSlot(name, day));
-    assert.ok(bucket.length > 60 && bucket.length < 140, `第 ${day} 天批次 ${bucket.length}`);
-  }
-  const covered = names.filter(name => [100, 101, 102].some(day => rotationSlot(name, day)));
-  assert.equal(covered.length, 300);
-});
+function behind(days, added = 1) {
+  const fetchedAt = new Date(NOW - days * DAY).toISOString();
+  return { ...record(fetchedAt), weeks: weeks().map(row => ({
+    week: row.week - (days > 1 ? 7 * DAY / 1000 : 0), days: Array(7).fill(added), total: added * 7,
+  })) };
+}
 
-test('当日集合已齐时仍用剩余预算轮转长尾', async () => {
-  const now = Date.parse('2026-11-02T00:13:00Z');
-  const dayIndex = Math.floor(now / DAY);
-  const tail = Array.from({ length: 20 }, (_, i) => `tail/repo-${i}`).find(name => rotationSlot(name, dayIndex));
-  const olderAnchor = Date.parse('2026-10-25T00:00:00Z');   // 最新周止于 11-01，窗口落后一个统计日
-  const olderWeeks = Array.from({ length: 6 }, (_, i) => ({ week: (olderAnchor - i * 7 * DAY) / 1000, total: 7, days: Array(7).fill(1) }));
-  const rows = [
-    { fullName: 'main/repo', githubId: 1, availability: 'available', stars: 100, fetchedAt: new Date(now).toISOString(), createdAt: '2026-10-20T00:00:00Z' },
-    { fullName: tail, githubId: 2, availability: 'available', stars: 100, fetchedAt: new Date(now).toISOString(), createdAt: '2025-01-01T00:00:00Z' },
-  ];
-  const cache = { schemaVersion: 1, repositories: {
-    'main/repo': record('2026-11-02T00:00:00Z'),
-    [tail]: { source: 'github-star-history', fetchedAt: '2026-11-01T23:00:00.000Z', weeks: olderWeeks },
-  }, status: {} };
+test('预算紧张时先补重点，再按旧日界补长尾，下一轮仅请求剩余缺口', async () => {
+  const rows = projects(7);
+  rows[0].createdAt = rows[6].createdAt = '2026-10-20T00:00:00Z';
+  // 仅重点集合中的两个元数据过期，所有长尾的元数据均过期。
+  for (const i of [0, 2, 3, 4, 5]) rows[i].fetchedAt = '2026-10-29T00:00:00Z';
+  const activity = cache({
+    'test/repo-0': behind(1), 'test/repo-1': behind(1, 20), // repo-2 从未采过
+    'test/repo-3': behind(2), 'test/repo-4': behind(4),
+    'test/repo-5': behind(0), 'test/repo-6': behind(0),
+  });
   const seen = [];
-  const result = await fillStarHistory(rows, cache, { now: () => now,
-    fetchImpl: async url => { seen.push(new URL(url).pathname); return response(); } });
-  assert.equal(result.before.pending, 0);                     // 当日验收已无缺口
-  assert.equal(result.before.rotating, 1);                    // 长尾只有今天轮到的那一个
-  assert.deepEqual(seen, [`/repos/${tail}/stargazers/history`]); // 只补长尾，不动已齐的当日集合
+  const options = { now: () => NOW, maxRequests: 4,
+    fetchImpl: async url => { seen.push(new URL(url).pathname.split('/')[3]); return response(); } };
+  const first = await fillStarHistory(rows, activity, options);
+  assert.equal(first.before.required, rows.length);
+  assert.equal(first.before.rotating, 0);
+  assert.equal(first.before.priorityRequired, 4);
+  assert.equal(first.before.pending, 5);
+  assert.equal(first.before.metadata.available, 4);
+  assert.equal(first.before.metadata.pending, 2);
+  assert.equal(first.before.metadata.total, rows.length);
+  assert.deepEqual(seen.slice(0, 3).sort(), ['repo-0', 'repo-1', 'repo-2']);
+  assert.equal(seen[3], 'repo-4');
+  assert.equal(first.requests, 4);
+  assert.equal(first.after.pending, 1);
+  const second = await fillStarHistory(rows, first.activity, options);
+  assert.deepEqual(seen.slice(4), ['repo-3']);
+  assert.equal(second.requests, 1);
+  assert.equal(second.after.pending, 0);
+});
+
+test('冷却中的重点不阻挡长尾，所有未更新的工程仍按实际缺口披露', async () => {
+  const rows = projects(4);
+  const activity = cache({ 'test/repo-1': behind(1), 'test/repo-2': behind(3), 'test/repo-3': behind(2) });
+  activity.status.historyAttempts = {
+    'test/repo-0': { retryAfter: new Date(NOW + DAY).toISOString() },
+    'test/repo-2': { retryAfter: new Date(NOW + DAY).toISOString() },
+  };
+  const seen = [];
+  const result = await fillStarHistory(rows, activity, { now: () => NOW,
+    fetchImpl: async url => { seen.push(new URL(url).pathname.split('/')[3]); return response(); } });
+  assert.deepEqual(seen, ['repo-3', 'repo-1']);
+  assert.equal(result.requests, 2);
+  assert.equal(result.after.pending, 2);
+  assert.equal(result.after.cooldownPending, 2);
+  assert.equal(result.after.retryablePending, 0);
+  assert.equal(result.reason, 'cooldown-or-upstream-delay');
+});
+
+test('空闲元数据名单按最早采样时间排列，排除重点、不可用、冷却和当日已更新的工程', () => {
+  const rows = projects(8);
+  for (const row of rows) row.fetchedAt = '2026-10-29T00:00:00Z';
+  rows[0].createdAt = '2026-10-20T00:00:00Z';
+  rows[1].nextRetryAt = new Date(NOW + DAY).toISOString();
+  rows[2].fetchedAt = '2026-11-01T16:00:00Z';
+  rows[3].availability = 'unavailable';
+  rows[4].fetchedAt = null;
+  rows[6].fetchedAt = '2026-10-26T00:00:00Z';
+  const activity = cache(Object.fromEntries(rows.map(p => [p.fullName, behind(0)])));
+  activity.status.historyUnavailable = { 'test/repo-7': new Date(NOW + DAY).toISOString() };
+  const state = inspectHistoryState({ projects: rows }, activity, NOW);
+  assert.deepEqual(state.extraMetadataPendingRepositories, ['test/repo-4', 'test/repo-6', 'test/repo-5']);
+  assert.deepEqual(state.metadataPendingRepositories.map(p => p.fullName), ['test/repo-0']);
+  assert.equal(state.metadata.available, 1);
+  assert.equal(state.metadata.pending, 1);
+  assert.equal(state.required, 6);
+  assert.equal(state.pending, 0);
+});
+
+test('最旧日界的单仓库延迟不阻塞其余日界，失败项进入冷却且只消耗一次请求', async () => {
+  const rows = projects(2);
+  const activity = cache({ 'test/repo-0': behind(3), 'test/repo-1': behind(1) });
+  const result = await fillStarHistory(rows, activity, { now: () => NOW,
+    fetchImpl: async url => response(200, {}, url.includes('repo-0/') ? behind(3).weeks : weeks()) });
+  assert.equal(result.requests, 2);
   assert.equal(result.updated, 1);
+  assert.equal(result.failures, 1);
+  assert.equal(result.after.pending, 1);
+  assert.equal(result.after.cooldownPending, 1);
+});
+
+test('将调用方预留额度传入历史请求，批内达到预留值立即停止', async () => {
+  let calls = 0;
+  const result = await fillStarHistory(projects(4), cache({}), {
+    token: 'test-token', now: () => NOW, quotaReserve: 100,
+    fetchImpl: async () => response(200, {
+      'x-ratelimit-remaining': String(102 - ++calls), 'x-ratelimit-reset': String((NOW + DAY) / 1000),
+    }),
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.requests, 2);
+  assert.equal(result.updated, 2);
+  assert.equal(result.reason, 'rate-limit');
+});
+
+test('404 也计请求并触发全局额度保护，冷却期重入不重复累计上轮请求', async () => {
+  const rows = projects(3);
+  let calls = 0;
+  const options = { now: () => NOW, quotaReserve: 100, token: 'test-token',
+    fetchImpl: async () => {
+      calls++;
+      return response(404, { 'x-ratelimit-remaining': '100', 'x-ratelimit-reset': String((NOW + DAY) / 1000) });
+    } };
+  const first = await fillStarHistory(rows, cache({}), options);
+  assert.equal(first.requests, 1);
+  assert.equal(first.reason, 'rate-limit');
+  assert.equal(first.after.cooldownPending, 1);
+  assert.equal(first.after.retryablePending, 2);
+  const second = await fillStarHistory(rows, first.activity, options);
+  assert.equal(second.requests, 0);
+  assert.equal(second.updated, 0);
+  assert.equal(second.reason, 'rate-limit');
+  assert.equal(calls, 1);
 });
 
 test('404 冷却项不会阻塞其他工程，也不会反复请求', async () => {
@@ -189,7 +278,7 @@ test('运行时间预算到期后不再发新请求', async () => {
   assert.equal(result.reason, 'time-budget');
 });
 
-test('自动八轮先补历史再采元数据，最后补新候选，共享请求预算', async () => {
+test('凌晨自动采集先补历史再采元数据，最后补新候选，共享请求预算', async () => {
   const seen = [];
   let round = 0;
   const result = await runScheduledSync({ profile: 'full', budget: 4600, maxNewPerRound: 50, now: () => NOW, report: () => {},
@@ -220,11 +309,11 @@ test('维护轮把当日元数据缺口作为定向名单，冷却项不占名�
     fill: async () => ({ requests: 0, reason: 'complete' }),
     collect: async options => { seen = options; return { requests: 1, exitCode: 0 }; },
   });
-  // 不传名单时采集器按全局最旧排序，靠前的是三天轮转的长尾，当日缺口几乎不会推进。
+  // 不传名单时采集器按全局最旧排序，容易优先选到长尾，重点缺口几乎不会推进。
   assert.deepEqual(seen.metadataNames, ['owner/live']);
 });
 
-test('没有当日缺口时保持全量刷新，不强行定向到空名单', async () => {
+test('旧状态未提供额外元数据名单时，兼容原有全量刷新行为', async () => {
   const current = { available: 100, pending: 0, staleWindow: false, cutoff: '2026-11-02T00:00:00.000Z',
     metadata: { pending: 0 }, metadataPendingRepositories: [] };
   let seen;
@@ -233,6 +322,20 @@ test('没有当日缺口时保持全量刷新，不强行定向到空名单', as
     collect: async options => { seen = options; return { requests: 1, exitCode: 0 }; },
   });
   assert.equal(seen.metadataNames, null);
+});
+
+test('增星与重点元数据已齐时，维护轮只更新额外缺口，名单为空不再重复采集', async () => {
+  const current = { available: 100, pending: 0, staleWindow: false, cutoff: '2026-11-02T00:00:00.000Z',
+    metadata: { pending: 0 }, metadataPendingRepositories: [] };
+  const seen = [];
+  for (const extraMetadataPendingRepositories of [['test/oldest', 'test/older'], []]) {
+    await runScheduledSync({ profile: 'hot', now: () => NOW, report: () => {},
+      inspect: async () => ({ ...current, extraMetadataPendingRepositories }),
+      fill: async () => ({ requests: 0, reason: 'complete' }),
+      collect: async options => { seen.push(options.metadataNames); return { requests: 2, exitCode: 0 }; },
+    });
+  }
+  assert.deepEqual(seen, [['test/oldest', 'test/older']]);
 });
 
 test('日界轮历史阶段为元数据保留预算，不再独吞整轮额度', async () => {

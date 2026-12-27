@@ -5,9 +5,9 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { emptyStarActivity, refreshStarActivity, summarizeStarActivity, limitStopsBatch, quotaFromHeader, isSecondaryRateLimit } from '../src/data/star-activity.js';
+import { emptyStarActivity, refreshStarActivity, summarizeStarActivity, limitStopsBatch, quotaFromHeader, quotaPauseUntil, isSecondaryRateLimit } from '../src/data/star-activity.js';
 import { discoverySearchPlan, classifyRepositoryDetails, translateWithProvider, withinScope, scopeCutoffMs } from '../src/data/github-data.js';
-import { reconcileRepositoryState } from '../src/data/repository-state.js';
+import { attachPushHistory, reconcileRepositoryState } from '../src/data/repository-state.js';
 import { isExcludedRepository } from '../src/data/repository-exclusions.js';
 import { BUSINESS_SEED_REPOSITORIES } from '../src/data/business-seeds.js';
 
@@ -58,7 +58,7 @@ export function toSnapshotProject(data, fetchedAt, previous = {}) {
   // A changed original invalidates the persisted translation; identical text
   // keeps it so the Chinese description survives routine metadata refreshes.
   const keepTranslation = description === (previous.description || '');
-  return {
+  const project = {
     ...previous, id: data.full_name, githubId: integer(data.id) || integer(previous.githubId), fullName: data.full_name,
     name: data.name || data.full_name.split('/')[1],
     description,
@@ -78,6 +78,8 @@ export function toSnapshotProject(data, fetchedAt, previous = {}) {
     fetchedAt, sampleDate: day(fetchedAt), availability: 'available', lastAttemptAt: fetchedAt,
     nextRetryAt: null, lastError: null, source: 'github-rest', metadataSource: 'github-rest',
   };
+  // 本轮 REST 响应只提供 pushedAt，不能用新 fetchedAt 再次核验从旧对象展开的历史。
+  return attachPushHistory(project, [previous, { fetchedAt, pushedAt: project.pushedAt }], Date.parse(fetchedAt));
 }
 
 /**
@@ -179,7 +181,7 @@ export function discoveryQueries(now) {
 // Injected I/O lets tests exercise resuming and rate limiting without network.
 export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
   now = () => new Date().toISOString(), token = '', limit = 750, budget = 900,
-  discover = true, discoveryPages = 2, reserve = 5, maxRuntimeMs = 20 * 60_000, activity = null,
+  discover = true, discoveryPages = 2, reserve = 5, coreReserve = reserve, maxRuntimeMs = 20 * 60_000, activity = null,
   harvest = false, harvestMinStars = 1000, harvestMaxStars = null, harvestDelayMs = 2200,
   maxNewRepositories = Infinity, metadataNames = null, onCheckpoint = null, checkpointEvery = 250, discoveryPriority = null,
   seedRepositories = [] } = {}) {
@@ -249,7 +251,7 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
   const canRequest = (resource) => {
     if (halted || requests >= budget || Date.now() - startedClock >= maxRuntimeMs) return false;
     const rate = rates[resource];
-    return !(rate && rate.remaining <= reserve && Date.parse(rate.resetAt) > Date.parse(now()));
+    return !(rate && rate.remaining <= (resource === 'core' ? coreReserve : reserve) && Date.parse(rate.resetAt) > Date.parse(now()));
   };
   async function request(path, resource) {
     if (!canRequest(resource)) return null;
@@ -258,9 +260,14 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
     const remainingHeader = response.headers.get('x-ratelimit-remaining');
     const resetHeader = response.headers.get('x-ratelimit-reset');
     const bucket = response.headers.get('x-ratelimit-resource') || resource;
-    if (remainingHeader !== null && Number.isFinite(Number(remainingHeader))) {
-      rates[bucket] = { remaining: Number(remainingHeader),
+    const left = quotaFromHeader(remainingHeader);
+    if (left !== null) {
+      rates[bucket] = { remaining: left,
         resetAt: resetHeader && Number.isFinite(Number(resetHeader)) ? new Date(Number(resetHeader) * 1000).toISOString() : null };
+      if (bucket === 'core') {
+        retryAfter = quotaPauseUntil(left, rates[bucket].resetAt, coreReserve, Date.parse(now()));
+        if (retryAfter) halted = true;
+      }
     }
     if ([401, 403, 429].includes(response.status)) {
       const retrySeconds = Number(response.headers.get('retry-after'));
@@ -269,7 +276,10 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
       if (limitStopsBatch({ status: response.status, quotaRemaining: quotaFromHeader(remainingHeader), retryAfterSeconds: retrySeconds,
         secondary: response.status === 403 && await isSecondaryRateLimit(response) })) {
         halted = true;
-        retryAfter = retrySeconds > 0 ? new Date(Date.parse(now()) + retrySeconds * 1000).toISOString() : rates[bucket]?.resetAt || null;
+        const clock = Date.parse(now());
+        const reset = Date.parse(rates[bucket]?.resetAt);
+        const waitUntil = retrySeconds > 0 ? clock + retrySeconds * 1000 : reset > clock ? reset : clock + 60_000;
+        retryAfter = new Date(Math.max(Date.parse(retryAfter) || 0, waitUntil)).toISOString();
         warn(`GitHub HTTP ${response.status}; collection stopped${retryAfter ? ` until at least ${retryAfter}` : ''}.`);
       } else {
         warn(`${path}: GitHub HTTP ${response.status}; cooling this repository down and continuing.`);

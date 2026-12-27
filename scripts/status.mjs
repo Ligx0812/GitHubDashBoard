@@ -3,6 +3,8 @@
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SURGE_BOARDS } from '../src/data/github-data.js';
+import { coversLatestWindow } from '../src/data/star-activity.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PRECOMPUTED_MAX_AGE_MS = 6 * 3_600_000;
@@ -18,6 +20,16 @@ function fresh(document, now, maxAgeMs = PRECOMPUTED_MAX_AGE_MS) {
   return Number.isFinite(generated) && now - generated <= maxAgeMs;
 }
 
+// 新部署可能还没有星史。仅当协调器确认当期有可排名的工程时，才要求派生文件跟上该日界。
+function coveredCutoff(completion, now) {
+  if (!coversLatestWindow(completion?.cutoff, now) || completion.staleWindow || !Array.isArray(completion.boards)) return null;
+  const cutoff = Date.parse(completion.cutoff);
+  const covered = completion.boards.some(board =>
+    SURGE_BOARDS.some(config => config.id === board?.id) && Number.isSafeInteger(board.eligible)
+    && board.eligible > 0 && Date.parse(board.windowEnd) === cutoff);
+  return covered ? cutoff : null;
+}
+
 export async function buildStatus({ root = ROOT, now = Date.now() } = {}) {
   const dataDir = join(resolve(root), 'src/data');
   const scratch = join(resolve(root), '.scratch/scheduled-sync');
@@ -29,8 +41,15 @@ export async function buildStatus({ root = ROOT, now = Date.now() } = {}) {
   const daily = await readJson(join(scratch, 'daily-state.json'));
   const reasons = [];
   if (!snapshot) reasons.push('missing-snapshot');
-  if (!fresh(precomputed, now)) reasons.push('stale-precomputed');
-  if (!fresh(directory, now)) reasons.push('stale-directory');
+  const cutoff = coveredCutoff(latest?.completion, now);
+  for (const [name, document] of Object.entries({ precomputed, directory })) {
+    if (!fresh(document, now)) reasons.push(`stale-${name}`);
+    else if (cutoff !== null) {
+      const end = Date.parse(document.windowEnd);
+      if (!Number.isFinite(end)) reasons.push(`missing-${name}-window`);
+      else if (end < cutoff) reasons.push(`lagging-${name}-window`);
+    }
+  }
   if (latest?.status && !['complete', 'partial'].includes(latest.status)) reasons.push(`scheduler-${latest.status}`);
   const projects = Array.isArray(snapshot?.projects) ? snapshot.projects : null;
   const status = {

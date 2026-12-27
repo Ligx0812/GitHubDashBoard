@@ -1,4 +1,5 @@
 import { chooseStarActivityRecord, mergeStarActivity } from './star-activity.js';
+import { collectPushHistory, verifiedPushTime } from './push-activity.js';
 
 const NAME = /^[\w.-]+\/[\w.-]+$/;
 const validId = value => Number.isSafeInteger(value) && value > 0;
@@ -7,8 +8,19 @@ const namesOf = row => [row.fullName, ...(Array.isArray(row.repositoryAliases) ?
   .filter(name => typeof name === 'string' && NAME.test(name));
 const defined = row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== undefined));
 
+// 用各次原始采样的时间核验历史。只有当前 pushedAt 时无需在快照中重复保存。
+export function attachPushHistory(project, observations, now) {
+  const times = collectPushHistory(observations, now);
+  if (times.length > 1 || (times.length && Date.parse(times[0]) !== Date.parse(project.pushedAt))) {
+    project.pushHistory = times;
+  } else {
+    delete project.pushHistory;
+  }
+  return project;
+}
+
 // 身份优先使用 GitHub 的稳定 ID；只有身份不冲突时才允许按全名回退。
-function repositoryGroups(rows) {
+function repositoryGroups(rows, now) {
   const validRows = rows.filter(row => row && NAME.test(row.fullName || ''));
   const exclusionsById = new Map();
   const latestById = new Map();
@@ -52,6 +64,11 @@ function repositoryGroups(rows) {
     for (const row of group.rows) {
       const changed = typeof row.description === 'string' && typeof merged.description === 'string' && row.description !== merged.description;
       const next = { ...merged, ...defined(row) };
+      // 缺少推送字段的新采样不能把旧候选或当时尚未发生的推送变成有效记录。
+      if (row.pushedAt !== undefined && row !== group.rows.at(-1)
+          && !Number.isFinite(verifiedPushTime(row, row.pushedAt, now))) {
+        delete next.pushedAt;
+      }
       if (changed) {
         next.descriptionZh = row.descriptionZh || null;
         next.descriptionZhAt = row.descriptionZh ? row.descriptionZhAt || null : null;
@@ -68,6 +85,9 @@ function repositoryGroups(rows) {
       .filter(name => name.toLowerCase() !== merged.fullName.toLowerCase())
       .map(name => [name.toLowerCase(), name])).values()];
     merged.repositoryAliasExclusions = [...(exclusionsById.get(group.id) || [])];
+    if (now !== undefined && (group.rows.length > 1 || merged.pushHistory !== undefined)) {
+      attachPushHistory(merged, group.rows, now);
+    }
     group.project = merged;
   }
   // 名称被另一个 ID 重新使用时，仅展示该名称的最新已知所有者，不混入旧身份字段。
@@ -80,16 +100,16 @@ function repositoryGroups(rows) {
   return { groups: [...currentByName.values()], allGroups: [...groups.values()], idsByName };
 }
 
-export function mergeRepositoryRows(before = [], next = []) {
+export function mergeRepositoryRows(before = [], next = [], { now = Date.now() } = {}) {
   // 不同有效 ID 即使同名也不能在这里丢掉冲突证据；reconcile 会隔离旧历史并选当前所有者。
-  return repositoryGroups([...before, ...next]).allGroups.map(group => group.project);
+  return repositoryGroups([...before, ...next], now).allGroups.map(group => group.project);
 }
 
 // 两类历史仍保留原有的观测值与采样时刻；这里只迁移有证据的身份别名。
 export function reconcileRepositoryState(projects, {
   history = {}, starActivity = { schemaVersion: 1, repositories: {}, status: {} }, now = Date.now(),
 } = {}) {
-  const { groups, idsByName } = repositoryGroups(projects);
+  const { groups, idsByName } = repositoryGroups(projects, now);
   const nextHistory = structuredClone(history);
   const nextActivity = structuredClone(starActivity);
   nextActivity.repositories ||= {};
@@ -142,7 +162,7 @@ export function reconcileRepositoryState(projects, {
 
 // 先保留每份来源的仓库身份，再合并它的名称键历史，防止旧磁盘同名数据污染新 ID。
 export function mergeRepositoryStates(before = {}, next = {}, { now = Date.now() } = {}) {
-  const rows = mergeRepositoryRows(before.projects || [], next.projects || []);
+  const rows = mergeRepositoryRows(before.projects || [], next.projects || [], { now });
   const combinedGroups = repositoryGroups(rows);
   const projects = reconcileRepositoryState(rows, { now }).projects;
   const targets = repositoryGroups(projects).groups;

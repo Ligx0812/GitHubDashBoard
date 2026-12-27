@@ -2,15 +2,28 @@
 
 $ErrorActionPreference = 'Stop'
 $config = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'sync-task-config.psd1')
+$revisionPattern = '-ScheduleRevision\s+' + [regex]::Escape($config.Revision) + '(\s|$)'
+$runner = Join-Path $PSScriptRoot 'scheduled-sync.ps1'
+function Assert-SyncAction {
+    param([xml]$Xml, [bool]$IsWatch)
+    $exec = $Xml.Task.Actions.Exec
+    if (@($Xml.Task.Actions.ChildNodes).Count -ne 1 -or $exec.WorkingDirectory -ne (Split-Path -Parent $PSScriptRoot) -or
+        $exec.Arguments -notmatch ('-File\s+"' + [regex]::Escape($runner) + '"(\s|$)') -or
+        $exec.Arguments -notmatch $revisionPattern -or
+        (($exec.Arguments -match '-RecoveryWatch(\s|$)') -ne $IsWatch)) { throw '任务入口、工作目录或版本标识与当前部署不符' }
+    if ($Xml.Task.Settings.MultipleInstancesPolicy -ne 'IgnoreNew' -or $Xml.Task.Settings.StartWhenAvailable -ne 'true' -or
+        $Xml.Task.Settings.ExecutionTimeLimit -ne 'PT55M') { throw '计划任务的并发、错过后补跑或执行时限配置不符' }
+}
 $task = Get-ScheduledTask -TaskName $config.Name -TaskPath $config.Path -ErrorAction Stop
 [xml]$definition = Export-ScheduledTask -InputObject $task
 $triggers = @($definition.Task.Triggers.ChildNodes)
-if ($triggers.Count -ne 8) { throw '每日同步任务必须有八个触发器' }
+if ($triggers.Count -ne $config.Times.Count) { throw "每日同步任务应有 $($config.Times.Count) 个触发器，实际为 $($triggers.Count) 个" }
 $minutes = @()
 foreach ($trigger in $triggers) {
     if ($trigger.LocalName -ne 'CalendarTrigger' -or $trigger.ScheduleByDay.DaysInterval -ne '1') { throw '触发器必须每天重复' }
-    if ($trigger.Enabled -eq 'false' -or $trigger.EndBoundary) { throw '触发器不能禁用或设置结束日期' }
+    if ($trigger.Enabled -eq 'false' -or $trigger.EndBoundary -or $trigger.Repetition) { throw '主任务触发器不能禁用、到期或在日内重复' }
     $time = [datetimeoffset]::Parse($trigger.StartBoundary).ToOffset([timespan]::FromHours(8))
+    if ($time.Second -ne 0) { throw '每日同步触发器须按整分钟启动' }
     $minutes += $time.Hour * 60 + $time.Minute
 }
 $minutes = @($minutes | Sort-Object)
@@ -21,7 +34,7 @@ if ($minimumGap -lt 65) { throw '轮次间隔必须至少65分钟' }
 $actualTimes = @($minutes | ForEach-Object { '{0:00}:{1:00}' -f [math]::Floor($_ / 60), ($_ % 60) })
 if (($actualTimes -join ',') -ne ($config.Times -join ',')) { throw '实际触发时段与新版配置不一致' }
 if (-not $AllowInteractive -and [string]$task.Principal.LogonType -ne 'S4U') { throw '任务必须允许注销后运行（S4U）' }
-if ($definition.Task.Actions.Exec.Arguments -notmatch ('-ScheduleRevision\s+' + [regex]::Escape($config.Revision) + '(\s|$)')) { throw '任务缺少新版入口标识' }
+Assert-SyncAction $definition $false
 if ($definition.Task.Settings.Enabled -eq 'false') { throw '任务已禁用' }
 if ($definition.Task.Settings.DeleteExpiredTaskAfter) { throw '任务不能设置过期自动删除' }
 $info = Get-ScheduledTaskInfo -InputObject $task
@@ -34,8 +47,8 @@ if ($watchTriggers.Count -ne 1 -or $watchTriggers[0].LocalName -ne 'CalendarTrig
     $watchTriggers[0].Repetition.Duration -ne 'P1D' -or $watchTriggers[0].EndBoundary -or
     $watchTriggers[0].Enabled -eq 'false' -or [string]$watch.State -eq 'Disabled' -or
     $watchDefinition.Task.Settings.DeleteExpiredTaskAfter -or
-    $watchDefinition.Task.Actions.Exec.Arguments -notmatch '-RecoveryWatch' -or
-    $watchDefinition.Task.Actions.Exec.Arguments -notmatch '-ScheduleRevision\s+v2(\s|$)') { throw '覆盖守护任务配置无效' }
+    $watchDefinition.Task.Settings.Enabled -eq 'false') { throw '覆盖守护任务配置无效' }
+Assert-SyncAction $watchDefinition $true
 if (-not $AllowInteractive -and [string]$watch.Principal.LogonType -ne 'S4U') { throw '覆盖守护必须使用S4U' }
 $watchInfo = Get-ScheduledTaskInfo -InputObject $watch
 $statusPath = Join-Path (Split-Path -Parent $PSScriptRoot) '.scratch/scheduled-sync/latest-status.json'
@@ -83,7 +96,7 @@ $registration = [PSCustomObject]@{
         IntervalMinutes=$config.RecoveryIntervalMinutes;LastRun=$watchInfo.LastRunTime.ToString('o');
         LastResult=$watchInfo.LastTaskResult;NextRun=$watchInfo.NextRunTime.ToString('o')}
 }
-$json = $registration | ConvertTo-Json -Compress
+$json = $registration | ConvertTo-Json -Compress -Depth 5
 if ($WriteRegistration) {
     $registrationPath = Join-Path (Split-Path -Parent $PSScriptRoot) '.scratch/scheduled-sync/task-registration.json'
     $registrationDirectory = Split-Path -Parent $registrationPath

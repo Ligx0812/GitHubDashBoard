@@ -28,6 +28,24 @@ const registry = (projects) => ({ schemaVersion: 1, fetchedAt: OLD, projects });
 const response = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers });
 const options = (snapshot, overrides = {}) => ({ snapshot, discover: false, now: () => NOW, ...overrides });
 
+test('元数据实时剩余到达保留值即停并传递重置时间，不把核心预留量套到搜索桶', async () => {
+  const reset = Date.parse(NOW) + 600000;
+  const calls = [];
+  const result = await syncData(options(registry([project('a/one'), project('a/two')]), {
+    coreReserve: 100,
+    fetchImpl: async url => {
+      calls.push(url);
+      return response(repository('a/one'), 200, { 'x-ratelimit-remaining': '100', 'x-ratelimit-reset': String(reset / 1000) });
+    },
+  }));
+  assert.equal(calls.length, 1);
+  assert.equal(Date.parse(result.snapshot.sync.retryAfter), reset);
+  const search = await syncData(options({ ...registry([]), rateLimits: { search: { remaining: 20, resetAt: new Date(reset).toISOString() } } }, {
+    discover: true, coreReserve: 100, budget: 1, fetchImpl: async () => response({ items: [] }),
+  }));
+  assert.equal(search.snapshot.sync.requests, 1);
+});
+
 test('same-day samples update their closing value but retain prior UTC day baselines', () => {
   const old = { 'owner/repo': { '2026-09-27': 100 } };
   const first = recordDailySample(old, 'owner/repo', 110, '2026-09-28T01:00:00Z');
@@ -121,6 +139,27 @@ test('元数据缺 ID 保留已知身份，不同有效 ID 不继承本地注解
   assert.equal(replacement.githubId, 1000);
   assert.equal(replacement.descriptionZh, null);
   assert.equal(replacement.categoryOverride, undefined);
+});
+
+test('采集推送历史按原采样时间核验，改名保留，不同身份与未核验候选不继承', async () => {
+  const previous = { ...project('owner/original', OLD), githubId: 1200, pushedAt: '2026-09-24T07:00:00Z',
+    pushHistory: ['2026-09-24T03:00:00Z', '2026-09-21T16:00:00Z', '2026-09-21T15:59:59Z', '2026-09-25T12:00:00Z'] };
+  const data = { ...repository('owner/renamed'), id: previous.githubId };
+  const expected = ['2026-09-27T13:00:00.000Z', '2026-09-24T07:00:00.000Z', '2026-09-21T16:00:00.000Z'];
+  assert.deepEqual(toSnapshotProject(data, NOW, previous).pushHistory, expected);
+  const synced = await syncData(options(registry([previous]), { fetchImpl: async () => response(data) }));
+  assert.equal(synced.snapshot.projects.length, 1);
+  const [current] = synced.snapshot.projects;
+  assert.equal(current.fullName, data.full_name);
+  assert.equal(current.pushedAt, expected[0]);
+  assert.deepEqual(current.pushHistory, expected);
+  assert.deepEqual(toSnapshotProject({ ...data, pushed_at: '2026-09-27T14:00:00Z' }, NOW, current).pushHistory,
+    ['2026-09-27T14:00:00.000Z', ...expected.slice(1)]);
+  assert.equal(toSnapshotProject({ ...data, id: 1300 }, NOW, current).pushHistory, undefined);
+  for (const candidate of [{ ...previous, availability: 'unverified' }, { ...previous, fetchedAt: null }]) {
+    assert.equal(toSnapshotProject(data, NOW, candidate).pushHistory, undefined);
+  }
+  assert.deepEqual(toSnapshotProject({ ...data, pushed_at: '2026-09-29T00:00:00Z' }, NOW, previous).pushHistory, expected.slice(1));
 });
 
 test('successive limited runs resume at the oldest successful sample instead of restarting', async () => {

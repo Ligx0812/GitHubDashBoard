@@ -12,6 +12,7 @@ const publicFiles = new Set(['index.html', 'help.html', 'app.js', 'styles.css', 
 // 静态分块精简模式的目录索引与块只暴露固定命名格式，其余 src/data/directory 内容仍不可读。
 const STATIC_DIRECTORY_FILE = /^src\/data\/directory\/(?:index|chunk-\d{3,})\.json$/;
 const isPublicFile = (name) => publicFiles.has(name) || STATIC_DIRECTORY_FILE.test(name);
+publicFiles.add('src/data/push-activity.js');
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8' };
 // Text assets compress ~6-15x; binary (none here) would be skipped.
 const COMPRESSIBLE = new Set(['.json', '.js', '.css', '.html', '.svg']);

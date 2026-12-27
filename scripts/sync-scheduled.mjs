@@ -2,9 +2,9 @@ import { appendFile, mkdir, readFile, rename, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fillHistoryFiles, inspectHistoryFiles } from './fill-star-history.mjs';
-import { planCapacity, coverageCompletion } from './scheduled-policy.mjs';
+import { planCapacity, coverageCompletion, CORE_RESERVE, ROUND_BUDGET } from './scheduled-policy.mjs';
 import { planRecovery, REGULAR_TIMES } from './recovery-policy.mjs';
-import { acquireSyncLock, releaseSyncLock, runSync, parseArguments, atomicWriteJson } from './sync-github-data.mjs';
+import { acquireSyncLock, releaseSyncLock, runSync, parseArguments, atomicWriteJson, resolveToken } from './sync-github-data.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // 覆盖日志按行追加且无人回读历史行；超过阈值滚动成一代备份，避免无限增长（曾累积到 532 MB）。
@@ -21,23 +21,51 @@ export async function rotateCoverageLog(path, limit = COVERAGE_ROTATE_BYTES, bac
   }
 }
 
-export async function runScheduledSync({ profile = 'hot', budget = 4600, translateLimit = 250, harvest = false,
+// 仅在确认需要运行的批次查询。其他客户端也可能消耗同一账户的额度。
+export async function readCoreQuota({ token = resolveToken(), fetchImpl = fetch } = {}) {
+  if (!token) throw new Error('缺少定时采集凭据');
+  const response = await fetchImpl('https://api.github.com/rate_limit', {
+    headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(15000), redirect: 'error',
+  });
+  if (!response.ok) throw new Error('无法确认 GitHub 请求额度');
+  const core = (await response.json()).resources?.core;
+  if (!Number.isSafeInteger(core?.remaining) || core.remaining < 0 || !Number.isSafeInteger(core.reset)
+      || !Number.isSafeInteger(core.limit) || core.remaining > core.limit) throw new Error('GitHub 额度信息无效');
+  return { remaining: core.remaining, resetAt: new Date(core.reset * 1000).toISOString(), limit: core.limit };
+}
+
+export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET, translateLimit = 250, harvest = false,
   maxRuntimeMs = 50 * 60000, now = () => Date.now(), fill = fillHistoryFiles, collect = runSync, report = console.log,
   inspect = inspectHistoryFiles, historyTimes, maxNewPerRound = 250, recoveryState = null, lastStartedAt = null, regularTimes = REGULAR_TIMES,
+  readQuota = null,
 } = {}) {
   if (!['full', 'hot', 'recovery'].includes(profile) || !Number.isSafeInteger(budget) || budget <= 0) throw new Error('自动同步配置无效');
+  budget = Math.min(budget, ROUND_BUDGET);
   const deadlineAt = now() + maxRuntimeMs;
-  const initialState = await inspect();
+  const initialState = { ...await inspect() };
+  if (readQuota && !(Date.parse(initialState.retryAfter) > now())) {
+    try {
+      const live = await readQuota();
+      if (!(Date.parse(live.resetAt) > now()) || !Number.isSafeInteger(live.remaining)) throw new Error('额度已过期');
+      if (!(Date.parse(initialState.quota?.resetAt) > now()) || live.remaining < initialState.quota.remaining) initialState.quota = live;
+      report(JSON.stringify({ stage: 'core-quota', ...initialState.quota, reserve: CORE_RESERVE }));
+    } catch {
+      // 未确认配额时本轮不采，不能将一次网络错误当成满额。
+      initialState.quota = { remaining: 0, resetAt: new Date(now() + 60000).toISOString() };
+      report(JSON.stringify({ stage: 'core-quota', status: 'unavailable' }));
+    }
+  }
   const capacity = planCapacity(initialState, { budget, now: now(), historyTimes, maxNewPerRound });
   report(JSON.stringify({ stage: 'capacity-preflight', ...capacity }));
   let remaining = capacity.effectiveBudget, exitCode = 0;
   // 阶段间共享同一个退避时刻：任一阶段撞上全局限额后，后续阶段不应再向任何端点发请求。
   let blockedUntil = Date.parse(initialState.retryAfter) || NaN;
-  let rateLimited = false;
+  let rateLimited = blockedUntil > now();
   const phases = [];
   const metadataDeadline = count => deadlineAt - Math.min(Math.max(0, (deadlineAt - now()) / 3), Math.max(120000, count * 1000));
   const noteBackoff = at => { const ms = Date.parse(at); if (Number.isFinite(ms) && ms > now()) { blockedUntil = ms; rateLimited = true; } };
-  // 维护轮的元数据预算上限，与下面 collect 的 budget 取值保持一致。
+  // 有历史积压时，限制元数据的预留量。全部可重试历史采齐后才扩大元数据批次。
   const metadataCap = profile === 'full' ? Infinity : 450;
   // 当日验收缺口的定向名单：冷却中的不选，否则会白占本轮名额。
   const retryableMetadataTargets = state => {
@@ -54,20 +82,20 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
       phases.push(skipped); report(JSON.stringify(skipped));
       return skipped;
     }
-    // 历史阶段不再独吞整轮预算：日界翻转那一轮历史与元数据同时告急，先到先得会让元数据拿到 0 次请求。
+    // 只从覆盖历史后预计剩余的请求中预留元数据预算。
     const allowance = Math.max(0, remaining - reserve);
     if (allowance <= 0) {
       const skipped = { stage, requests: 0, updated: 0, reason: 'budget-reserved' };
       phases.push(skipped); report(JSON.stringify(skipped));
       return skipped;
     }
-    const result = await fill({ maxRequests: allowance, batchSize: 500, maxRuntimeMs: deadlineAt - now(),
+    const result = await fill({ maxRequests: allowance, batchSize: 500, quotaReserve: CORE_RESERVE, maxRuntimeMs: deadlineAt - now(),
       onProgress: progress => report(JSON.stringify({ stage, ...progress })),
     });
-    if (result.requests > remaining) throw new Error('历史补齐超出共享预算');
+    if (result.requests > allowance) throw new Error('历史补齐超出共享预算');
     remaining -= result.requests;
     if (result.reason === 'upstream-error') exitCode = 1;
-    if (result.reason === 'rate-limit') noteBackoff(result.activity?.status?.retryAfter);
+    if (result.reason === 'rate-limit') noteBackoff(result.activity?.status?.retryAfter || new Date(now() + 60000).toISOString());
     phases.push({ stage, requests: result.requests, updated: result.updated, reason: result.reason, before: result.before, after: result.after });
     report(JSON.stringify(phases.at(-1)));
     return result;
@@ -75,18 +103,18 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
   let initial;
   if (profile === 'recovery') {
     // 补偿仅复核缺口工程的可用性，不扩样、不翻译、不重刷已完整历史。
-    const historyNames = (initialState.pendingRepositories || []).map(p => p.fullName);
-    const names = [...new Set([...historyNames, ...(initialState.metadataPendingRepositories || []).map(p => p.fullName)])];
-    const metadataBudget = Math.min(remaining, Math.max(Math.min(300, historyNames.length),
-      remaining - Math.min(remaining, Math.ceil(initialState.pending * 1.1))));
-    if (names.length && remaining > 0 && now() < deadlineAt && !(blockedUntil > now())) {
+    const historyNames = (initialState.pendingRepositories || []).filter(p => p.verifyMetadata).map(p => p.fullName);
+    const names = [...new Set([...historyNames, ...retryableMetadataTargets(initialState)])];
+    const metadataBudget = Math.max(0, remaining - capacity.retryablePending);
+    if (names.length && metadataBudget > 0 && now() < deadlineAt && !(blockedUntil > now())) {
       const collectDeadline = initialState.pending > 0 ? metadataDeadline(initialState.pending) : deadlineAt;
       const result = await collect({ ...parseArguments([]), discover: false, harvest: false,
-        managedHistory: true, checkpoint: true, metadataNames: names, maxNewRepositories: 0,
+        managedHistory: true, checkpoint: true, metadataNames: names, maxNewRepositories: 0, coreReserve: CORE_RESERVE,
         maxRuntimeMs: Math.max(0, collectDeadline - now()),
         limit: Math.min(metadataBudget, names.length), budget: metadataBudget, translate: false, translateLimit: 0, deadlineAt: collectDeadline });
       if (result.requests > metadataBudget) throw new Error('补偿元数据超出共享预算');
       remaining -= result.requests;
+      noteBackoff(result.retryAfter);
       const resolved = result.unavailable > 0 && !result.failures;
       exitCode = resolved ? 0 : result.exitCode || 0;
       phases.push({ stage: 'metadata', ...result });
@@ -94,30 +122,34 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
     }
     initial = await backfill('history-after');
   } else {
-    // 给元数据留出它这一轮能真正花掉的名额（受 metadataCap 限制），其余交给历史。
-    const reserve = Math.min(retryableMetadataTargets(initialState).length, metadataCap, Math.max(0, remaining - 1));
+    // 先覆盖所有可重试的历史缺口，有余量才为本轮元数据保留请求。
+    const reserve = Math.min(retryableMetadataTargets(initialState).length, metadataCap,
+      Math.max(0, remaining - Math.max(1, capacity.retryablePending)));
     initial = await backfill('history-before', { reserve });
   }
   // 仅全局限额阻断后续阶段；个别历史失败保留缺口，但不能阻塞元数据与候选发现。
   if (profile !== 'recovery' && initial?.reason !== 'rate-limit' && !(blockedUntil > now()) && remaining > 0 && now() < deadlineAt) {
     const admissionState = await inspect();
-    const admission = planCapacity(admissionState, { budget, now: now(), historyTimes, maxNewPerRound });
+    const admission = planCapacity(admissionState, { budget, now: now(), historyTimes, maxNewPerRound, roundRemaining: remaining });
     const canDiscover = profile === 'full' && admission.discoveryLimit > 0;
-    const reservedRequests = Math.min(Math.max(0, remaining - 1), (admission.pending || 0) + (canDiscover ? admission.discoveryLimit : 0));
+    const reservedRequests = Math.min(Math.max(0, remaining - 1), admission.retryablePending + (canDiscover ? admission.discoveryLimit : 0));
     const collectDeadline = canDiscover || initialState.pending > 0 ? metadataDeadline(canDiscover ? admission.discoveryLimit : initialState.pending) : deadlineAt;
-    // 不传名单时采集器按全局最旧排序，靠前的是三天轮转的长尾，当日验收缺口的请求效率接近于零。
-    // 只有确实存在缺口时才定向；无缺口时保持原有全量刷新行为。
+    // 增星历史补齐后，剩余窗口可用于尚未刷新的元数据。热榜阶段不重复刷新已采样工程。
+    const targeted = profile === 'hot' && Array.isArray(admissionState.extraMetadataPendingRepositories);
     const metadataTargets = retryableMetadataTargets(admissionState);
-    const options = { ...parseArguments([]), limit: profile === 'full' ? 3000 : 300,
+    if (targeted && !metadataTargets.length && !admission.retryablePending) metadataTargets.push(...admissionState.extraMetadataPendingRepositories);
+    const expand = targeted && !admission.retryablePending;
+    const options = { ...parseArguments([]), limit: profile === 'full' || expand ? 3000 : 300,
       discover: canDiscover, discoveryPages: 2, maxNewRepositories: canDiscover ? admission.discoveryLimit : 0,
       discoveryPriority: admission.recentDiscoveryNeeded ? 'recent' : null,
       metadataNames: metadataTargets.length ? metadataTargets : null,
-      budget: Math.min(remaining - reservedRequests, metadataCap),
+      budget: Math.min(remaining - reservedRequests, expand ? 3000 : metadataCap), coreReserve: CORE_RESERVE,
       translateLimit: profile === 'full' ? translateLimit : 0, harvest: canDiscover && harvest,
       deadlineAt: collectDeadline, managedHistory: true,
     };
     report(JSON.stringify({ stage: 'discovery-policy', enabled: canDiscover, maxNewRepositories: options.maxNewRepositories, reason: admission.discoveryReason }));
-    const result = await collect(options);
+    const result = targeted && !metadataTargets.length
+      ? { requests: 0, result: 'no-pending-metadata', exitCode: 0 } : await collect(options);
     if (result.requests > options.budget) throw new Error('元数据采集超出共享预算');
     remaining -= result.requests;
     exitCode = Math.max(exitCode, result.exitCode || 0);
@@ -128,8 +160,9 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
     await backfill('history-after');
   }
   const finalState = await inspect();
-  const completion = coverageCompletion(finalState);
-  const capacityAfter = planCapacity(finalState, { budget, now: now(), historyTimes, maxNewPerRound });
+  const completion = coverageCompletion(finalState, now());
+  const capacityAfter = planCapacity(finalState, { budget, now: now(), historyTimes, maxNewPerRound,
+    roundRemaining: rateLimited ? 0 : remaining });
   const finalRound = capacity.finalHistoryRound;
   const recovery = planRecovery(finalState, { now: now(), previous: recoveryState,
     lastStartedAt: lastStartedAt || new Date(now()).toISOString(), attempted: profile === 'recovery', before: initialState, regularTimes });
@@ -145,7 +178,7 @@ export async function runScheduledSync({ profile = 'hot', budget = 4600, transla
     requests: capacity.effectiveBudget - remaining,
     remaining: budget - (capacity.effectiveBudget - remaining), usableRemaining: remaining,
     exitCode, status, rateLimited, blockedUntil: Number.isFinite(blockedUntil) ? new Date(blockedUntil).toISOString() : null,
-    coverageComplete: completion.complete, finalHistoryRound: finalRound, capacity, capacityAfter, completion, phases,
+    coverageComplete: recovery.historyComplete, finalHistoryRound: finalRound, capacity, capacityAfter, completion, phases,
     recovery };
   recovery.lastRun = { at: new Date(now()).toISOString(), profile, exitCode, status, requests: summary.requests,
     reasons: phases.map(p => ({ stage: p.stage, reason: p.reason || p.result || null })) };
@@ -228,14 +261,14 @@ async function main() {
         const nextAllowed = last ? previous + 60 * 60000 : 0;
         let result;
         if (nextAllowed > Date.parse(startedAt)) {
-          const budget = options.budget ?? 4600;
+          const budget = Math.min(options.budget ?? ROUND_BUDGET, ROUND_BUDGET);
           result = { profile: options.profile ?? 'hot', budget, requests: 0, remaining: budget, exitCode: 0,
             phases: [], status: 'skipped', coverageComplete: null, skipped: 'minimum-interval', nextAllowedAt: new Date(nextAllowed).toISOString() };
           console.log(JSON.stringify({ stage: 'complete', ...result }));
         } else {
           // 在整轮采集锁内记录实际启动，避免补触发或手动启动挤进同一小时。
           atomicWriteJson(startPath, { startedAt, profile: options.profile ?? 'hot' });
-          result = await runScheduledSync({ ...options, recoveryState: daily, lastStartedAt: startedAt, report: line => {
+          result = await runScheduledSync({ ...options, readQuota: readCoreQuota, recoveryState: daily, lastStartedAt: startedAt, report: line => {
             console.log(line);
             const event = JSON.parse(line);
             if (event.stage === 'capacity-preflight') atomicWriteJson(join(directory, 'capacity-preflight.json'), { at: new Date().toISOString(), ...event });

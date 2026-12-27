@@ -36,6 +36,13 @@ export function quotaFromHeader(header) {
   return Number.isFinite(value) ? value : null;
 }
 
+// 有些错误响应也会扣额度。先看剩余量，再处理内容，跨阶段沿用同一个停止时间。
+export function quotaPauseUntil(remaining, resetAt, reserve, now) {
+  if (!Number.isSafeInteger(remaining) || remaining > reserve) return null;
+  const reset = Date.parse(resetAt);
+  return new Date(reset > now ? reset : now + 3600000).toISOString();
+}
+
 // "覆盖最新完整统计日"与锚点时刻无关：窗口终点必须已结束，且距今不足一个统计日。
 // 这样 08:00 结束的统计日与 UTC 零点一样成立，也不必在拿到响应前假定锚点落在零点。
 export function coversLatestWindow(windowEnd, nowMs) {
@@ -165,6 +172,7 @@ export function mergeStarActivity(before = emptyStarActivity(), next = emptyStar
 export async function refreshStarActivity(projects, cache = emptyStarActivity(), {
   token = '', signal, fetchImpl = fetch, now = () => Date.now(), limit = 40, ttlMs = 2 * 3600000,
   force = false, onProgress, maxRuntimeMs = 90000, requiredWindowEnd = null, requireLatestWindow = false,
+  quotaReserve = HISTORY_RATE_RESERVE,
 } = {}) {
   const start = now();
   const result = { schemaVersion: 1, repositories: { ...cache.repositories }, status: { ...cache.status } };
@@ -268,6 +276,7 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
   const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10' };
   if (token) headers.Authorization = `Bearer ${token}`;
   for (const { lane, project } of queue) {
+    if (retryAfter) break;
     if (signal?.aborted || now() - start >= maxRuntimeMs) { message ||= '历史请求超时或已取消；保留最近成功缓存'; break; }
     requests++;
     queueTurns[lane]++;
@@ -279,9 +288,12 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
         { headers, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) });
       const rateRemaining = response.headers.get('x-ratelimit-remaining');
       const rateReset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
-      if (rateRemaining !== null && Number.isSafeInteger(Number(rateRemaining))) {
-        rateLimit = { remaining: Number(rateRemaining), resetAt: rateReset > 0 ? new Date(rateReset).toISOString() : null,
+      const left = quotaFromHeader(rateRemaining);
+      if (left !== null) {
+        rateLimit = { remaining: left, resetAt: rateReset > 0 ? new Date(rateReset).toISOString() : null,
           resource: response.headers.get('x-ratelimit-resource') || 'core', observedAt: new Date(now()).toISOString() };
+        retryAfter = quotaPauseUntil(left, rateLimit.resetAt, quotaReserve, now());
+        if (retryAfter) message = 'GitHub 历史请求已到保留额度，保存本批结果后暂停';
       }
       if (!response.ok) {
         const status = response.status;
@@ -304,7 +316,8 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
           failures++;
           historyAttempts[project.fullName].retryAfter = new Date(now() + HISTORY_RETRY_MS).toISOString();
           message = `GitHub 历史接口 HTTP ${status}${[403, 429].includes(status) ? '：访问或请求额度受限，可配置 Token 后刷新' : ''}；保留最近成功缓存`;
-          retryAfter = new Date(seconds > 0 ? now() + seconds * 1000 : reset > now() ? reset : now() + 3600000).toISOString();
+          const waitUntil = seconds > 0 ? now() + seconds * 1000 : reset > now() ? reset : now() + 3600000;
+          retryAfter = new Date(Math.max(Date.parse(retryAfter) || 0, waitUntil)).toISOString();
           break;
         }
         // 仓库级永久拒绝（403 拦截、451 法务下架）：冷却七天、不计入失败，也不拖停整批。
@@ -335,13 +348,6 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
       delete historyUnavailable[project.fullName];
       updated++;
       onProgress?.(result);
-      const remaining = response.headers.get('x-ratelimit-remaining');
-      if (remaining !== null && Number(remaining) <= HISTORY_RATE_RESERVE) {
-        message = 'GitHub 历史请求额度接近耗尽；已保存成功结果，稍后继续';
-        const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
-        retryAfter = new Date(reset > now() ? reset : now() + 3600000).toISOString();
-        break;
-      }
     } catch (error) {
       failures++;
       historyAttempts[project.fullName].retryAfter = new Date(now() + HISTORY_RETRY_MS).toISOString();

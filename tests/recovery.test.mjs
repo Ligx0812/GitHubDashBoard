@@ -22,9 +22,9 @@ test('末轮历史接口延迟后自动产生可执行的补偿计划，不能�
 });
 
 test('守护不会不断推迟已排好的重试，同时遵守额度重置和仓库冷却', () => {
-  const now = Date.parse('2026-11-10T05:00:00Z');
-  const first = planRecovery({ ...pending, quota: { remaining: 0, resetAt: '2026-11-10T06:00:00Z' } }, { now });
-  assert.equal(first.nextRunAt, '2026-11-10T06:01:00.000Z');
+  const now = Date.parse('2026-11-10T09:00:00Z');
+  const first = planRecovery({ ...pending, quota: { remaining: 0, resetAt: '2026-11-10T10:00:00Z' } }, { now });
+  assert.equal(first.nextRunAt, '2026-11-10T10:01:00.000Z');
   const second = planRecovery(pending, { now: now + 15 * 60000, previous: first });
   assert.equal(second.nextRunAt, first.nextRunAt);
   assert.equal(second.due, false);
@@ -32,12 +32,12 @@ test('守护不会不断推迟已排好的重试，同时遵守额度重置和�
 });
 
 test('自动补偿指数退避、避让主任务；逾期仍继续并保留未完成状态', () => {
-  const now = Date.parse('2026-11-10T05:00:00Z');
+  const now = Date.parse('2026-11-10T09:00:00Z');
   const first = planRecovery(pending, { now, attempted: true });
   assert.equal(first.status, 'overdue');
-  assert.equal(first.nextRunAt, '2026-11-10T06:05:00.000Z');
+  assert.equal(first.nextRunAt, '2026-11-10T10:05:00.000Z');
   const second = planRecovery(pending, { now: Date.parse(first.nextRunAt), previous: first, attempted: true });
-  assert.equal(second.nextRunAt, '2026-11-10T08:15:00.000Z');
+  assert.equal(second.nextRunAt, '2026-11-10T12:15:00.000Z');
   const reserved = planRecovery(pending, { now: Date.parse('2026-11-10T15:30:00Z') });
   assert.equal(reserved.reason, 'reserve-regular-round');
   assert.equal(reserved.nextRunAt, '2026-11-10T17:10:00.000Z');
@@ -62,20 +62,20 @@ test('历史完整但元数据未齐时继续补偿，两者完整才停止且�
 });
 
 test('单个历史延迟不饿死元数据队列，有进度时不扩大退避', async () => {
-  const now = Date.parse('2026-11-10T05:00:00Z');
+  const now = Date.parse('2026-11-10T09:00:00Z');
   let current = { ...pending, metadata: { pending: 2 }, metadataPendingRepositories: [{ fullName: 'owner/a' }, { fullName: 'owner/b' }] };
   const result = await runScheduledSync({ profile: 'recovery', now: () => now, inspect: async () => current, report: () => {},
     recoveryState: { target: pending.cutoff, stalledAttempts: 2, attemptCount: 2, pending: 1, metadata: { pending: 2 } },
-    collect: async o => { assert.deepEqual(o.metadataNames, ['owner/delayed', 'owner/a', 'owner/b']);
+    collect: async o => { assert.deepEqual(o.metadataNames, ['owner/a', 'owner/b']);
       current = { ...current, metadata: { pending: 0 }, metadataPendingRepositories: [] };return { requests: 3, exitCode: 0 }; },
     fill: async () => ({ requests: 1, updated: 0, reason: 'upstream-delay' }) });
   assert.equal(result.coverageComplete, false);
   assert.equal(result.recovery.stalledAttempts, 0);
-  assert.equal(result.recovery.nextRunAt, '2026-11-10T06:05:00.000Z');
+  assert.equal(result.recovery.nextRunAt, '2026-11-10T10:05:00.000Z');
 });
 
 test('补偿先复核缺口身份，确认404可解决缺口；不靠删除有效样本伪造覆盖', async () => {
-  let current = { ...pending };
+  let current = { ...pending, pendingRepositories: [{fullName:'owner/delayed',verifyMetadata:true}] };
   const seen = [];
   const result = await runScheduledSync({ profile: 'recovery', now: () => NOW, inspect: async () => current, report: () => {},
     collect: async o => {
@@ -120,6 +120,17 @@ test('冷却中的缺口保留披露但不否决当日验收', () => {
   assert.equal(plan.historyComplete, true); // 但不阻塞验收，否则单个永久 403 能红七天
   assert.equal(plan.complete, true);
   assert.equal(plan.status, 'complete');
+});
+
+test('本统计日内会解除冷却的历史缺口仍安排重试，长期停用保留披露', () => {
+  const now = Date.parse('2026-11-10T09:00:00Z');
+  const current = { ...pending, retryablePending: 0, cooldownPending: 1,
+    pendingRepositories: [{ fullName: 'owner/retry', retryAt: '2026-11-10T10:00:00Z' }] };
+  const waiting = planRecovery(current, { now });
+  assert.equal(waiting.complete, false);
+  assert.equal(waiting.nextRunAt, '2026-11-10T10:00:00.000Z');
+  current.pendingRepositories[0].retryAt = '2026-11-17T09:00:00Z';
+  assert.equal(planRecovery(current, { now }).complete, true);
 });
 
 test('补偿计划只落缺口样本并保留完整计数，落盘不随缺口线性膨胀', () => {
