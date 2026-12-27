@@ -9,6 +9,7 @@ import { readCategoryHistory } from '../scripts/category-runs.mjs';
 import { cacheCategoryDocument } from '../scripts/category-documents.mjs';
 import { fillReadmeCategories } from '../scripts/backfill-readme-categories.mjs';
 import { localDay } from '../scripts/deepseek-summary.mjs';
+import { projectId } from '../scripts/readme-service.mjs';
 
 const at = (hour, minute = 0) => new Date(2026, 11, 27, hour, minute).getTime();
 const prose = 'An interactive game system for creating adventures and quests.';
@@ -148,6 +149,29 @@ test('模型限流时立即停止并保留复核资格，历史仅展示可公�
   assert.match(record.items[0].reason, /DeepSeek.*429/);
   assert.doesNotMatch(JSON.stringify(record), /sensitive/);
   assert.ok(read().every(needsCategoryReview));
+});
+
+test('仓库转私有后，不使用来源未知的缓存，不带令牌补查，也不请求模型', async t => {
+  const { root, run, read } = fixture(t);
+  const project = row(0);
+  for (const folder of ['category-documents', 'category-review/readmes']) {
+    const path = join(root, '.scratch', folder);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, projectId(project) + '.json'), JSON.stringify({ ...project, result: 'found', markdown: prose }));
+  }
+  const calls = [];
+  let requests = 0;
+  const result = await run({ document: undefined, fetchImpl: async (url, opts) => {
+    const auth = new Headers(opts.headers).has('authorization');
+    calls.push({ url, auth, credentials: opts.credentials });
+    if (url.endsWith('/rate_limit')) return Response.json({ resources: { core: { limit: 60, remaining: 50, reset: at(19) / 1000 } } });
+    return auth ? new Response(prose) : new Response(null, { status: 404 });
+  }, generate: () => { requests++; return { category: 'gaming' }; } });
+  assert.equal(result.missing, 1);
+  assert.equal(requests, 0);
+  assert.ok(calls.some(c => c.url.endsWith('/repos/org/r0/readme')));
+  assert.ok(calls.every(c => !c.auth && c.credentials === 'omit'));
+  assert.equal(read()[0].readmeCategory.status, 'missing');
 });
 
 test('只读取同仓库的相对 README 引用，禁止越级和外部链接', async t => {

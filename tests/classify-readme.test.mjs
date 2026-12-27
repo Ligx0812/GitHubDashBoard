@@ -33,25 +33,40 @@ test('分类读取只使用匿名公开文件，默认分支不可用时尝试�
   await assert.rejects(fetchPublicReadme('../invalid', { rawOnly: true, fetchImpl: () => assert.fail() }), /无效/);
 });
 
-test('只有已核实的富余额度能查首选 README，额度头用尽后停止，密钥不发往文件域名', async () => {
+test('即使配置了令牌，首选 README 和额度检查也只用匿名通道并保留余量', async () => {
   const calls = [];
   const reader = createReadmeReader({
     token: 'fixture', now: () => 1000,
     fetchImpl: async (url, options) => {
       const { hostname, pathname } = new URL(url);
-      calls.push(hostname + pathname);
+      calls.push({ url: hostname + pathname, auth: options.headers.Authorization,
+        credentials: options.credentials, redirect: options.redirect });
       if (hostname === 'raw.githubusercontent.com') {
         assert.equal(options.headers.Authorization, undefined);
         return new Response(null, { status: 404 });
       }
       assert.equal(hostname, 'api.github.com');
-      assert.equal(options.headers.Authorization, 'Bearer fixture');
+      assert.equal(options.headers.Authorization, undefined);
       assert.equal(options.redirect, 'error');
-      if (pathname === '/rate_limit') return Response.json({ resources: { core: { limit: 5000, remaining: 4850, reset: 120 } } });
-      return new Response('the preferred document', { headers: { 'x-ratelimit-remaining': '4700' } });
+      if (pathname === '/rate_limit') return Response.json({ resources: { core: { limit: 60, remaining: 10, reset: 120 } } });
+      return new Response('the preferred document', { headers: { 'x-ratelimit-remaining': '5' } });
     },
   });
   assert.equal(await reader('demo/example'), 'the preferred document');
   assert.equal(await reader('demo/other'), '');
-  assert.deepEqual(calls.filter(url => url.startsWith('api.')), ['api.github.com/rate_limit', 'api.github.com/repos/demo/example/readme']);
+  assert.ok(calls.every(c => !c.auth && c.credentials === 'omit' && c.redirect === 'error'));
+  assert.deepEqual(calls.map(c => c.url).filter(url => url.startsWith('api.')),
+    ['api.github.com/rate_limit', 'api.github.com/repos/demo/example/readme']);
+});
+
+test('匿名额度不可确认、已到保留量或已过期时不补查首选文档', async () => {
+  for (const core of [null, { limit: 60, remaining: 5, reset: 120 }, { limit: 60, remaining: 60, reset: 1 }]) {
+    const calls = [];
+    const read = createReadmeReader({ now: () => 2000, fetchImpl: async url => {
+      calls.push(url);
+      return url.endsWith('/rate_limit') ? Response.json({ resources: { core } }) : new Response(null, { status: 404 });
+    } });
+    assert.equal(await read('demo/one'), '');
+    assert.equal(calls.length, 2);
+  }
 });

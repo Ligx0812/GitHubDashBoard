@@ -20,7 +20,7 @@ async function temporaryRoot(t) {
   return root;
 }
 
-test('按旧缓存的仓库名、创建和推送时间复用已读取正文，忽略缺失、损坏和未成功记录', async t => {
+test('即使仓库身份和推送时间相同，也不从两个旧缓存读取未经匿名验证的正文', async t => {
   const root = await temporaryRoot(t);
   const folder = join(root, '.scratch/category-review/readmes');
   const path = join(folder, projectId(project) + '.json');
@@ -36,8 +36,13 @@ test('按旧缓存的仓库名、创建和推送时间复用已读取正文，�
   await writeFile(path, '{');
   assert.equal(await readCategoryDocument(root, project), null);
   await writeFile(path, JSON.stringify(saved));
-  assert.equal(await readCategoryDocument(root, project), '中'.repeat(12000));
-  assert.deepEqual(await readdir(join(root, '.scratch')), ['category-review']);
+  assert.equal(await readCategoryDocument(root, project), null);
+  const old = join(root, '.scratch/category-documents');
+  await mkdir(old, { recursive: true });
+  await writeFile(join(old, projectId(project) + '.json'), JSON.stringify({ ...saved, githubId: project.githubId }));
+  assert.equal(await readCategoryDocument(root, project), null);
+  await cacheCategoryDocument(root, project, '公开文档');
+  assert.equal(await readCategoryDocument(root, project), '公开文档');
 });
 
 test('新缓存只保存必要字段和有限正文，推送变化、仓库重建或换 ID 后失效', async t => {

@@ -8,7 +8,7 @@ import { writePrecomputed } from '../src/data/precompute.mjs';
 import { acquireSyncLock, releaseSyncLock, atomicWriteJson } from './sync-github-data.mjs';
 import { DAY_LIMIT, generateDeepSeekCategory, localDay, modelFailureReason, readDailyQuota } from './deepseek-summary.mjs';
 import { cacheCategoryDocument, readCategoryDocument } from './category-documents.mjs';
-import { failureReason, saveCategorySnapshot } from './backfill-readme-categories.mjs';
+import { createReadmeReader, failureReason, saveCategorySnapshot } from './backfill-readme-categories.mjs';
 import { createCategoryRecorder } from './category-runs.mjs';
 import { projectId } from './readme-service.mjs';
 
@@ -43,10 +43,10 @@ async function cached(path) {
   }
 }
 
-export async function documentFor(root, project, fetchImpl = fetch) {
+export async function documentFor(root, project, fetchImpl = fetch, readme = createReadmeReader({ fetchImpl })) {
   const saved = await readCategoryDocument(root, project);
   // A cache miss must not spend a GitHub API slot reserved for collection.
-  let text = saved || await fetchPublicReadme(project.fullName, { rawOnly: true, fetchImpl });
+  let text = saved || await readme(project.fullName);
   // Some raw README files are symlink targets. Resolve one relative README
   // within this repository only, never follow URLs or arbitrary markdown links.
   const rawPath = text?.trim().replace(/^\.\//, '');
@@ -102,7 +102,7 @@ async function commit({ root, now, recorder, planned, results, publish }) {
 // under .sync.lock, so an in-flight review cannot block star collection.
 export async function reviewCategoryBatch({
   root, cacheDir, directory, day, isCurrent, getKey, focusMissing,
-  now = Date.now, generate = generateDeepSeekCategory, document = documentFor, publish = writePrecomputed,
+  now = Date.now, generate = generateDeepSeekCategory, fetchImpl = fetch, document, publish = writePrecomputed,
 }) {
   const start = now();
   const today = () => day === localDay(new Date(now()));
@@ -119,6 +119,7 @@ export async function reviewCategoryBatch({
   const recorder = createCategoryRecorder(root, console.warn, 'deepseek');
   const results = [];
   try {
+    const readme = createReadmeReader({ fetchImpl, now });
     await mkdir(folder, { recursive: true });
     const planned = Math.min(queue.length, quota.remaining - reserveSlots, 8);
     const progress = () => recorder.progress({ startedAt: iso(start), ...totals(planned, results.map(r => r.item)) });
@@ -133,7 +134,7 @@ export async function reviewCategoryBatch({
       const item = { fullName };
       try {
         if (!results.length) progress();
-        const markdown = await document(root, project);
+        const markdown = document ? await document(root, project) : await documentFor(root, project, fetchImpl, readme);
         if (!markdown?.trim()) {
           item.status = 'missing';
           item.retryAt = iso(now() + 7 * 86400000);

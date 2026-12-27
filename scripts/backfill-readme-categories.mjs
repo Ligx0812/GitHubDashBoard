@@ -8,8 +8,6 @@ import {
 } from '../src/data/github-data.js';
 import { isExcludedRepository } from '../src/data/repository-exclusions.js';
 import { quotaFromHeader } from '../src/data/star-activity.js';
-import { CORE_RESERVE, ROUND_BUDGET } from './scheduled-policy.mjs';
-import { readCoreQuota } from './sync-scheduled.mjs';
 import {
   acquireSyncLock, releaseSyncLock, atomicWriteJson, openPrimaryStore, verifyStoreIfEnabled, writeDataManifest,
 } from './sync-github-data.mjs';
@@ -21,11 +19,23 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HOUR = 3600_000;
 const categories = new Set(CATEGORY_META.map(item => item.id));
 const iso = ms => new Date(ms).toISOString();
-const RESERVE = ROUND_BUDGET + CORE_RESERVE;
+const ANONYMOUS_RESERVE = 5;
 
-// A default README can have a nonstandard filename. Only try the repository
-// API when there is confirmed headroom for the next complete star batch.
-export function createReadmeReader({ token = process.env.GITHUB_TOKEN, fetchImpl = fetch, now = Date.now } = {}) {
+// The collector's token may also grant private access. Both the optional
+// preferred-document lookup and its quota check use the anonymous bucket.
+async function anonymousQuota(fetchImpl) {
+  const response = await fetchImpl('https://api.github.com/rate_limit', {
+    headers: { Accept: 'application/vnd.github+json' }, credentials: 'omit',
+    signal: AbortSignal.timeout(6000), redirect: 'error',
+  });
+  if (!response.ok) return null;
+  const core = (await response.json()).resources?.core;
+  if (!Number.isSafeInteger(core?.remaining) || !Number.isSafeInteger(core.limit)
+      || core.remaining < 0 || core.remaining > core.limit || !Number.isSafeInteger(core.reset)) return null;
+  return { remaining: core.remaining, resetAt: core.reset * 1000 };
+}
+
+export function createReadmeReader({ fetchImpl = fetch, now = Date.now } = {}) {
   let quota;
   return async fullName => {
     let failure;
@@ -36,19 +46,15 @@ export function createReadmeReader({ token = process.env.GITHUB_TOKEN, fetchImpl
       if (error.deferred) throw error;
       failure = error;
     }
-    if (token && quota === undefined) {
-      quota = await readCoreQuota({ token, fetchImpl }).catch(() => null);
-    }
-    if (!quota || quota.remaining <= RESERVE || !(Date.parse(quota.resetAt) > now())) {
+    if (quota === undefined) quota = await anonymousQuota(fetchImpl).catch(() => null);
+    if (!quota || quota.remaining <= ANONYMOUS_RESERVE || quota.resetAt <= now()) {
       if (failure) throw failure;
       return '';
     }
     return fetchPublicReadme(fullName, { preferRaw: false, fetchImpl: async (url, options) => {
       if (url !== `https://api.github.com/repos/${fullName}/readme`) throw new Error('Unexpected README endpoint');
       quota.remaining--;
-      const response = await fetchImpl(url, {
-        ...options, redirect: 'error', headers: { ...options.headers, Authorization: `Bearer ${token}` },
-      });
+      const response = await fetchImpl(url, { ...options, credentials: 'omit', redirect: 'error' });
       quota.remaining = Math.min(quota.remaining, quotaFromHeader(response.headers.get('x-ratelimit-remaining')) ?? 0);
       const retryAfter = response.headers.get('retry-after');
       if ([401, 403, 429].includes(response.status) || (retryAfter && retryAfter !== '0')) {
