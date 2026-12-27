@@ -140,8 +140,9 @@ export async function translateDescriptions(repos, { fetchImpl = fetch, now = ()
  */
 const LOW_STAR_STARS = 1000;
 const LOW_STAR_INTERVAL_HOURS = 36;
-export function buildUpdateQueue(projects, now, { activity = null } = {}) {
+export function buildUpdateQueue(projects, now, { activity = null, priorityMetadataNames = [] } = {}) {
   const nowMs = Date.parse(now);
+  const priority = new Set(priorityMetadataNames);
   // 历史404只触发一次元数据复核；只有仓库接口确认不可用才排除样本。
   const needsAvailabilityCheck = repo => {
     const until = Date.parse(activity?.status?.historyUnavailable?.[repo.fullName]);
@@ -168,7 +169,8 @@ export function buildUpdateQueue(projects, now, { activity = null } = {}) {
   return projects.filter((repo) => VALID_NAME.test(repo.fullName || '') &&
     !isExcludedRepository(repo) &&
     (!repo.nextRetryAt || Date.parse(repo.nextRetryAt) <= Date.parse(now)))
-    .sort((a, b) => needsAvailabilityCheck(b) - needsAvailabilityCheck(a) ||
+    .sort((a, b) => Number(priority.has(b.fullName)) - Number(priority.has(a.fullName)) ||
+      needsAvailabilityCheck(b) - needsAvailabilityCheck(a) ||
       (staleness(b) + boost(b)) - (staleness(a) + boost(a)) ||
       Number(Boolean(a.createdAt)) - Number(Boolean(b.createdAt)) ||
       a.fullName.localeCompare(b.fullName));
@@ -183,7 +185,7 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
   now = () => new Date().toISOString(), token = '', limit = 750, budget = 900,
   discover = true, discoveryPages = 2, reserve = 5, coreReserve = reserve, maxRuntimeMs = 20 * 60_000, activity = null,
   harvest = false, harvestMinStars = 1000, harvestMaxStars = null, harvestDelayMs = 2200,
-  maxNewRepositories = Infinity, metadataNames = null, onCheckpoint = null, checkpointEvery = 250, discoveryPriority = null,
+  maxNewRepositories = Infinity, metadataNames = null, priorityMetadataNames = [], onCheckpoint = null, checkpointEvery = 250, discoveryPriority = null,
   seedRepositories = [] } = {}) {
   if (!Number.isSafeInteger(checkpointEvery) || checkpointEvery < 1) throw new Error('Invalid checkpoint interval');
   if (maxNewRepositories !== Infinity && (!Number.isSafeInteger(maxNewRepositories) || maxNewRepositories < 0)) throw new Error('Invalid new repository limit');
@@ -494,9 +496,9 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
       }
     }
   }
-  const eligible = buildUpdateQueue([...repos.values()], startedAt, { activity: nextActivity })
-    .filter(repo => !metadataNames || metadataNames.includes(repo.fullName))
-    .filter((repo) => !refreshed.has(repo.fullName.toLowerCase()));
+  const targets = metadataNames && new Set(metadataNames);
+  const candidates = [...repos.values()].filter(repo => (!targets || targets.has(repo.fullName)) && !refreshed.has(repo.fullName.toLowerCase()));
+  const eligible = buildUpdateQueue(candidates, startedAt, { activity: nextActivity, priorityMetadataNames });
   const queue = eligible.slice(0, limit);
   for (const repo of queue) {
     if (!canRequest('core')) break;

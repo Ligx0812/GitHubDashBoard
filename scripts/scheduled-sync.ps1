@@ -1,5 +1,5 @@
 ﻿param(
-    [datetime]$ScheduledTime = (Get-Date),
+    [datetime]$ScheduledTime,
     [switch]$PlanOnly,
     [switch]$VerifyConnection,
     [string]$ScheduleRevision = '',
@@ -7,6 +7,13 @@
 )
 
 $ErrorActionPreference = 'Stop'
+function Get-BeijingTime {
+    return ([datetimeoffset](Get-Date)).ToOffset([timespan]::FromHours(8))
+}
+# 显式传入的轮次已是北京时间。默认按实际启动时刻选择批次，包括错过后的补跑。
+if (-not $PSBoundParameters.ContainsKey('ScheduledTime')) {
+    $ScheduledTime = (Get-BeijingTime).DateTime
+}
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $projectRoot
 $config = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'sync-task-config.psd1')
@@ -63,10 +70,11 @@ if (Test-Path -LiteralPath $pruneScript) {
         $pruneSummary = & $nodePath $pruneScript --dir $logDirectory --keep-runs $keepRuns --max-age-days $maxAgeDays --coverage-backup-max-mb $backupMaxMb
         if ($pruneSummary) { Add-Content -LiteralPath (Join-Path $logDirectory 'prune-log.jsonl') -Value $pruneSummary -Encoding UTF8 }
     } catch {
-        Add-Content -LiteralPath (Join-Path $logDirectory 'prune-error.log') -Value ('{0} prune failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message) -Encoding UTF8
+        Add-Content -LiteralPath (Join-Path $logDirectory 'prune-error.log') -Value ('{0} prune failed: {1}' -f (Get-BeijingTime).ToString('o'), $_.Exception.Message) -Encoding UTF8
     }
 }
-$stamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
+# collection-status.mjs 以 +08:00 解析文件名，按采集器实际启动时刻匹配本轮日志。
+$stamp = (Get-BeijingTime).ToString('yyyy-MM-dd-HHmmss', [cultureinfo]::InvariantCulture)
 $prefix = if ($RecoveryWatch) { "$stamp-watch" } else { $stamp }
 $outputLog = Join-Path $logDirectory "$prefix.log"
 $errorLog = Join-Path $logDirectory "$prefix-error.log"
@@ -77,7 +85,7 @@ function Update-TaskRegistration {
     try {
         $null = & $checkScript -WriteRegistration
     } catch {
-        $message = '{0} task-registration refresh failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message
+        $message = '{0} task-registration refresh failed: {1}' -f (Get-BeijingTime).ToString('o'), $_.Exception.Message
         Add-Content -LiteralPath (Join-Path $Directory 'task-registration-error.log') -Value $message -Encoding UTF8
     }
 }
@@ -102,11 +110,11 @@ function Invoke-ReadmeCategoryBackfill {
         $worker.WaitForExit()
         $worker.Refresh()
         if ($null -eq $worker.ExitCode -or $worker.ExitCode -ne 0) {
-            Add-Content -LiteralPath $categoryError -Value ('{0} category backfill exited with code {1}' -f (Get-Date).ToString('o'), $worker.ExitCode) -Encoding UTF8 -ErrorAction SilentlyContinue
+            Add-Content -LiteralPath $categoryError -Value ('{0} category backfill exited with code {1}' -f (Get-BeijingTime).ToString('o'), $worker.ExitCode) -Encoding UTF8 -ErrorAction SilentlyContinue
         }
     } catch {
         # 解析日志或补齐失败不改变采集退出码，也不阻断本轮发布。
-        Add-Content -LiteralPath $categoryError -Value ('{0} category backfill failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.GetType().Name) -Encoding UTF8 -ErrorAction SilentlyContinue
+        Add-Content -LiteralPath $categoryError -Value ('{0} category backfill failed: {1}' -f (Get-BeijingTime).ToString('o'), $_.Exception.GetType().Name) -Encoding UTF8 -ErrorAction SilentlyContinue
     }
 }
 $quotedArgs = @('"' + $collectorArgs[0] + '"') + $collectorArgs[1..($collectorArgs.Length - 1)]
@@ -127,14 +135,14 @@ try {
             & $nodePath $precomputeScript --source json | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "precompute exited with code $LASTEXITCODE" }
         } catch {
-            Add-Content -LiteralPath (Join-Path $logDirectory 'precompute-error.log') -Value ('{0} precompute failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message) -Encoding UTF8
+            Add-Content -LiteralPath (Join-Path $logDirectory 'precompute-error.log') -Value ('{0} precompute failed: {1}' -f (Get-BeijingTime).ToString('o'), $_.Exception.Message) -Encoding UTF8
         }
     }
     # 采集结束后刷新运行状态（供页面/运维读取）；失败只记日志。
     $statusScript = Join-Path $PSScriptRoot 'status.mjs'
     if (Test-Path -LiteralPath $statusScript) {
         try { & $nodePath $statusScript --root $projectRoot --write | Out-Null }
-        catch { Add-Content -LiteralPath (Join-Path $logDirectory 'status-error.log') -Value ('{0} status failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message) -Encoding UTF8 }
+        catch { Add-Content -LiteralPath (Join-Path $logDirectory 'status-error.log') -Value ('{0} status failed: {1}' -f (Get-BeijingTime).ToString('o'), $_.Exception.Message) -Encoding UTF8 }
     }
     exit $exitCode
 } finally {

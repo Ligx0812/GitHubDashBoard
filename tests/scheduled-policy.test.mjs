@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { planCapacity, coverageCompletion } from '../scripts/scheduled-policy.mjs';
 import { readCoreQuota, runScheduledSync } from '../scripts/sync-scheduled.mjs';
+import { syncData } from '../scripts/sync-github-data.mjs';
 
 const NOW = Date.parse('2026-11-09T07:41:00Z');
 const state = overrides => ({ available: 10342, pending: 0, staleWindow: false, cutoff: '2026-11-09T00:00:00.000Z', ...overrides });
@@ -73,6 +74,54 @@ test('全量历史积压时主任务和补偿都优先补历史，不为每个�
       collect: async () => assert.fail('增星额度不能被重复的元数据请求占用'),
     });
     assert.equal(result.requests, 4600);
+  }
+});
+
+test('已补齐历史的维护轮同批核验重点和其他元数据，合计最多 3000 条', async () => {
+  for (const count of [1500, 3500]) {
+    const extra = Array.from({ length: count }, (_, i) => 'a/tail' + i);
+    const current = state({ metadata: { pending: 2 }, metadataPendingRepositories: [
+      { fullName: 'a/priority' }, { fullName: 'a/cooling', retryAt: new Date(NOW + 60000).toISOString() },
+    ], extraMetadataPendingRepositories: extra });
+    const result = await runScheduledSync({ profile: 'hot', inspect: async () => current, now: () => NOW, report: () => {},
+      fill: async () => ({ requests: 0, reason: 'complete' }),
+      collect: async options => {
+        assert.equal(options.budget, 3000);
+        assert.equal(options.limit, 3000);
+        assert.equal(options.discover, false);
+        assert.deepEqual(options.metadataNames, ['a/priority', ...extra]);
+        return { requests: Math.min(options.budget, options.metadataNames.length), exitCode: 0 };
+      },
+    });
+    assert.equal(result.requests, Math.min(count + 1, 3000));
+  }
+});
+
+test('真实采集队列先核验重点再采更旧的普通工程，保留 core 余量且不挤占历史缺口', async () => {
+  const projects = ['a/oldest', 'a/older', 'a/priority'].map((fullName, i) => ({
+    fullName, availability: 'available', stars: 2000, fetchedAt: new Date(NOW - (4 - i) * 86400000).toISOString(),
+  }));
+  for (const pending of [0, 1]) {
+    const current = state({ pending, metadata: { pending: 1 }, metadataPendingRepositories: [{ fullName: 'a/priority' }],
+      extraMetadataPendingRepositories: ['a/oldest', 'a/older'] });
+    const seen = [];
+    const result = await runScheduledSync({ profile: 'hot', inspect: async () => current, now: () => NOW, report: () => {},
+      readQuota: async () => ({ remaining: 102, resetAt: new Date(NOW + 3600000).toISOString() }),
+      fill: async () => ({ requests: 0, reason: pending ? 'upstream-error' : 'complete' }),
+      collect: async options => {
+        if (pending) assert.deepEqual(options.metadataNames, ['a/priority']);
+        const outcome = await syncData({ ...options, snapshot: { projects }, now: () => new Date(NOW).toISOString(),
+          fetchImpl: async url => {
+            const fullName = new URL(url).pathname.slice('/repos/'.length);
+            seen.push(fullName);
+            return Response.json({ full_name: fullName, stargazers_count: 2000, created_at: '2026-01-01T00:00:00Z' });
+          },
+        });
+        return { requests: outcome.snapshot.sync.requests, exitCode: outcome.exitCode };
+      },
+    });
+    assert.deepEqual(seen, pending ? ['a/priority'] : ['a/priority', 'a/oldest']);
+    assert.equal(result.requests, seen.length);
   }
 });
 

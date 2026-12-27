@@ -19,7 +19,7 @@ function taskFixture(t) {
   // 凭据验证入口也只使用本地模拟响应，绝不连接 GitHub。
   const mockFetch = join(root, 'mock-fetch.mjs');
   writeFileSync(mockFetch, 'globalThis.fetch = async () => Response.json({ resources: { core: { limit: 1234 } } });');
-  const run = (args, fixture = {}) => spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'scripts/scheduled-sync.ps1'), ...args],
+  const run = (args, fixture = {}) => spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(root, fixture.utc ? 'clock.ps1' : 'scripts/scheduled-sync.ps1'), ...args],
     { cwd: root, encoding: 'utf8', windowsHide: true, env: {
       ...process.env, GITHUB_TOKEN: 'test-only-token',
       NODE_OPTIONS: '--import=' + pathToFileURL(mockFetch).href, TASK_FIXTURE: JSON.stringify(fixture),
@@ -29,6 +29,37 @@ function taskFixture(t) {
     } });
   return { root, run };
 }
+
+test('主机为 UTC 时按北京时间选择周一打捞和维护轮，日志同样按北京时间命名', { skip: process.platform !== 'win32' }, t => {
+  const { root, run } = taskFixture(t);
+  // 用 UTC 时钟模拟跨日，保留被测脚本的默认参数绑定，不改变宿主机时区。
+  writeFileSync(join(root, 'clock.ps1'), `
+    param([switch]$PlanOnly, [string]$ScheduleRevision, [string]$ScheduledTime, [switch]$RecoveryWatch)
+    function Get-Date { ([datetimeoffset]::Parse(($env:TASK_FIXTURE | ConvertFrom-Json).utc)).UtcDateTime }
+    & (Join-Path $PSScriptRoot 'scripts/scheduled-sync.ps1') @PSBoundParameters
+    exit $LASTEXITCODE
+  `);
+  const sunday = { utc: '2026-11-08T18:15:07Z' };
+  const plan = (clock, ...args) => {
+    const result = run(['-PlanOnly', ...args], clock);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const monday = plan(sunday);
+  assert.equal(monday.Time, '02:15');
+  assert.equal(monday.FullBatch, true);
+  assert.ok(monday.Arguments.includes('--harvest'));
+  const morning = plan({ utc: '2026-11-09T00:05:00Z' });
+  assert.equal(morning.Time, '08:05');
+  assert.ok(morning.Arguments.includes('hot'));
+  assert.ok(!morning.Arguments.includes('--harvest'));
+  const explicit = plan(sunday, '-ScheduledTime', '2026-11-10T02:15:00');
+  assert.equal(explicit.Time, '02:15');
+  assert.ok(!explicit.Arguments.includes('--harvest'));
+  const result = run(['-ScheduleRevision', 'v2', '-RecoveryWatch'], sunday);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(existsSync(join(root, '.scratch/scheduled-sync/2026-11-09-021507-watch.log')));
+});
 
 test('旧任务定义不能发起采集，新版标识可正常进入采集器', { skip: process.platform !== 'win32' }, t => {
   const { root, run } = taskFixture(t);

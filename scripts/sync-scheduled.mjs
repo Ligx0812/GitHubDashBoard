@@ -136,13 +136,15 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
     const collectDeadline = canDiscover || initialState.pending > 0 ? metadataDeadline(canDiscover ? admission.discoveryLimit : initialState.pending) : deadlineAt;
     // 增星历史补齐后，剩余窗口可用于尚未刷新的元数据。热榜阶段不重复刷新已采样工程。
     const targeted = profile === 'hot' && Array.isArray(admissionState.extraMetadataPendingRepositories);
-    const metadataTargets = retryableMetadataTargets(admissionState);
-    if (targeted && !metadataTargets.length && !admission.retryablePending) metadataTargets.push(...admissionState.extraMetadataPendingRepositories);
     const expand = targeted && !admission.retryablePending;
+    const priorityTargets = retryableMetadataTargets(admissionState);
+    // 两组共用同一次采集的额度、截止时间和限流状态；采集器排序时也要保留重点优先级。
+    const metadataTargets = expand ? [...priorityTargets, ...admissionState.extraMetadataPendingRepositories] : priorityTargets;
     const options = { ...parseArguments([]), limit: profile === 'full' || expand ? 3000 : 300,
       discover: canDiscover, discoveryPages: 2, maxNewRepositories: canDiscover ? admission.discoveryLimit : 0,
       discoveryPriority: admission.recentDiscoveryNeeded ? 'recent' : null,
       metadataNames: metadataTargets.length ? metadataTargets : null,
+      priorityMetadataNames: expand ? priorityTargets : [],
       budget: Math.min(remaining - reservedRequests, expand ? 3000 : metadataCap), coreReserve: CORE_RESERVE,
       translateLimit: profile === 'full' ? translateLimit : 0, harvest: canDiscover && harvest,
       deadlineAt: collectDeadline, managedHistory: true,
