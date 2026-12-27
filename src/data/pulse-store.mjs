@@ -286,6 +286,15 @@ export async function openPulseStore({ root = DEFAULT_ROOT, dbPath, jsonDir, rea
       });
     },
 
+    // 分类任务只需快照。星史尚未初始化时，已有的工程也必须保留。
+    // 仅从未写入快照时允许退回 JSON。损坏的快照不能被旧副本覆盖。
+    loadSnapshot() {
+      const snapshot = buildSnapshot();
+      if (!Object.keys(snapshot).length && !db.prepare('SELECT 1 FROM projects LIMIT 1').get()) return null;
+      assertArray(snapshot.projects, 'snapshot.projects');
+      return snapshot;
+    },
+
     /** 用一个事务替换快照数据集；其他两个数据集的行保持不变。 */
     saveSnapshot(snapshot) {
       return store.transaction(() => {

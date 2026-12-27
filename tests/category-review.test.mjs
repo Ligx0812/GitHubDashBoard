@@ -3,16 +3,35 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
+import { openPulseStore } from '../src/data/pulse-store.mjs';
 import { CATEGORY_VERSION, README_CATEGORY_VERSION, needsCategoryReview, fetchPublicReadme } from '../src/data/github-data.js';
 import { reviewCategoryBatch, summaryReserve, documentFor } from '../scripts/category-review.mjs';
 import { readCategoryHistory } from '../scripts/category-runs.mjs';
 import { cacheCategoryDocument } from '../scripts/category-documents.mjs';
-import { fillReadmeCategories } from '../scripts/backfill-readme-categories.mjs';
+import { fillReadmeCategories, runReadmeBackfill } from '../scripts/backfill-readme-categories.mjs';
 import { localDay } from '../scripts/deepseek-summary.mjs';
 import { projectId } from '../scripts/readme-service.mjs';
 
 const at = (hour, minute = 0) => new Date(2026, 11, 27, hour, minute).getTime();
 const prose = 'An interactive game system for creating adventures and quests.';
+let sqlite = true;
+try { createRequire(import.meta.url)('node:sqlite'); } catch { sqlite = false; }
+const sqliteOnly = { skip: sqlite ? false : '需要内置 node:sqlite' };
+async function primaryFixture(t, n) {
+  const previous = process.env.GITHUB_PULSE_STORE;
+  let store;
+  // Close SQLite before fixture() removes its temporary folder on Windows.
+  t.after(() => {
+    if (previous === undefined) delete process.env.GITHUB_PULSE_STORE;
+    else process.env.GITHUB_PULSE_STORE = previous;
+    store?.close();
+  });
+  const job = fixture(t, n);
+  store = await openPulseStore({ root: job.root });
+  process.env.GITHUB_PULSE_STORE = 'sqlite';
+  return { ...job, store };
+}
 function row(i) {
   const identity = { githubId: 50 + i, createdAt: '2026-10-10T00:00:00Z', pushedAt: '2026-12-26T00:00:00Z' };
   return { ...identity, availability: 'available', fetchedAt: '2026-12-27T02:00:00Z',
@@ -138,6 +157,60 @@ test('复核期间的新推送、人工分类或同名仓库更换身份均不�
   assert.ok(read().every(p => p.readmeCategory.status === 'unclear'));
   assert.equal(read()[1].categoryOverride, 'data');
   assert.deepEqual(await readCategoryHistory(root), []);
+});
+
+test('规则补齐以主库为准，星史未初始化时也保留主库独有的工程、人工分类和元数据', sqliteOnly, async t => {
+  const { root, read, save, store } = await primaryFixture(t);
+  const latest = { ...row(0), stars: 9876 };
+  delete latest.readmeCategory;
+  save([{ ...latest, stars: 1 }, { ...row(1), readmeCategory: undefined }]);
+  const extra = { ...row(2), category: 'data' };
+  const manual = { ...row(1), categoryOverride: 'ai' };
+  store.saveSnapshot({ marker: 'db', projects: [latest, manual, extra] });
+  assert.equal(store.loadDatasets(), null);
+  const calls = [];
+  const report = await runReadmeBackfill({ root, now: () => at(18), pauseMs: 0,
+    readme: name => { calls.push(name); return 'A 2D game engine for multiplayer games.'; } });
+  assert.equal(report.classified, 1);
+  assert.deepEqual(calls, [latest.fullName]);
+  const saved = store.loadSnapshot();
+  assert.equal(saved.marker, 'db');
+  assert.deepEqual(saved.projects, read());
+  const [{ readmeCategory, ...unchanged }, ...other] = saved.projects;
+  assert.equal(readmeCategory.category, 'gaming');
+  assert.deepEqual(unchanged, latest);
+  assert.deepEqual(other, [manual, extra]);
+});
+
+test('模型复核完成后在锁内重读主库，跳过新推送和换库的答复，保留同时更新的工程和星史', sqliteOnly, async t => {
+  const { run, read, store } = await primaryFixture(t, 3);
+  const history = { 'org/r0': { '2026-12-26': 9999 } };
+  const activity = { repositories: { 'org/r0': { weeks: [] } } };
+  store.saveSnapshot({ projects: read() });
+  store.saveHistory(history);
+  store.saveActivity(activity);
+  const rows = [{ ...row(0), stars: 9999 }, { ...row(1), pushedAt: '2026-12-27T07:00:00Z' },
+    { ...row(2), githubId: 8000 }, row(3)];
+  const report = await run({ generate: () => {
+    store.saveSnapshot({ marker: 'latest', projects: rows });
+    return { category: 'gaming' };
+  } });
+  assert.equal(report.classified, 1);
+  const saved = read();
+  assert.equal(saved[0].stars, 9999);
+  assert.equal(saved[0].readmeCategory.category, 'gaming');
+  assert.deepEqual(saved.slice(1), rows.slice(1));
+  assert.deepEqual(store.loadDatasets(), { snapshot: { marker: 'latest', projects: saved }, history, activity });
+});
+
+test('主库快照损坏时停止补齐并释放锁，不以旧 JSON 回灌', sqliteOnly, async t => {
+  const { root, data, read, store } = await primaryFixture(t);
+  store.saveSnapshot({ projects: [row(0), row(1)] });
+  store.transaction(db => db.exec("UPDATE projects SET data = 'invalid' WHERE seq = 0"));
+  await assert.rejects(runReadmeBackfill({ root, readme: () => assert.fail('cannot fetch') }), SyntaxError);
+  assert.deepEqual(read(), [row(0)]);
+  assert.equal(store.stats().projects, 2);
+  assert.equal(existsSync(join(data, '.sync.lock')), false);
 });
 
 test('模型限流时立即停止并保留复核资格，历史仅展示可公开的原因', async t => {

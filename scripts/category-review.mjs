@@ -8,7 +8,7 @@ import { writePrecomputed } from '../src/data/precompute.mjs';
 import { acquireSyncLock, releaseSyncLock, atomicWriteJson } from './sync-github-data.mjs';
 import { DAY_LIMIT, generateDeepSeekCategory, localDay, modelFailureReason, readDailyQuota } from './deepseek-summary.mjs';
 import { cacheCategoryDocument, readCategoryDocument } from './category-documents.mjs';
-import { createReadmeReader, failureReason, saveCategorySnapshot } from './backfill-readme-categories.mjs';
+import { createReadmeReader, failureReason, withCategorySnapshot } from './backfill-readme-categories.mjs';
 import { createCategoryRecorder } from './category-runs.mjs';
 import { projectId } from './readme-service.mjs';
 
@@ -67,10 +67,7 @@ function totals(planned, items) {
 // The collector may have published or renamed a repository while the model
 // was running. Re-read under the shared lock, merge only matching annotations.
 async function commit({ root, now, recorder, planned, results, publish }) {
-  const lock = join(root, 'src/data/.sync.lock');
-  if (!acquireSyncLock(lock)) return null;
-  try {
-    const snapshot = JSON.parse(await readFile(join(root, 'src/data/github-snapshot.json'), 'utf8'));
+  return withCategorySnapshot(root, null, async (snapshot, save) => {
     const rows = new Map(snapshot.projects.map(p => [p.fullName, p]));
     const items = [];
     let changed = false;
@@ -90,12 +87,12 @@ async function commit({ root, now, recorder, planned, results, publish }) {
       };
       changed = true;
     }
-    if (changed) await saveCategorySnapshot(root, snapshot);
+    if (changed) await save();
     const counts = totals(planned, items);
     recorder.finish({ ...counts, at, items });
     if (changed) await publish({ root, source: 'json', now: now(), categoryReview: true });
     return counts;
-  } finally { releaseSyncLock(lock); }
+  });
 }
 
 // Independent lock for the slow model requests. No network calls are made

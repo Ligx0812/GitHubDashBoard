@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,7 @@ import {
 import { isExcludedRepository } from '../src/data/repository-exclusions.js';
 import { quotaFromHeader } from '../src/data/star-activity.js';
 import {
-  acquireSyncLock, releaseSyncLock, atomicWriteJson, openPrimaryStore, verifyStoreIfEnabled, writeDataManifest,
+  acquireSyncLock, releaseSyncLock, atomicWriteJson, openPrimaryStore, writeDataManifest,
 } from './sync-github-data.mjs';
 import { classifyReadme } from './classify-readme.mjs';
 import { createCategoryRecorder } from './category-runs.mjs';
@@ -161,45 +161,50 @@ export async function fillReadmeCategories(snapshot, {
   return report;
 }
 
-// Both passes commit only the README annotation under the collector lock.
-export async function saveCategorySnapshot(root, snapshot) {
-  const primary = await openPrimaryStore({ root });
+// Read and write through one handle while holding the collector lock. Opening
+// SQLite again after reading JSON could overwrite more recent collector rows.
+export async function withCategorySnapshot(root, busy, operation) {
+  const lock = join(root, 'src/data/.sync.lock');
+  if (!acquireSyncLock(lock)) return busy;
+  let primary;
   try {
-    atomicWriteJson(join(root, 'src/data/github-snapshot.json'), snapshot);
-    primary?.saveSnapshot(snapshot);
-    await writeDataManifest({ root });
-    await verifyStoreIfEnabled(primary, { root });
-  } finally { primary?.close(); }
+    const path = join(root, 'src/data/github-snapshot.json');
+    primary = await openPrimaryStore({ root });
+    const snapshot = primary?.store.loadSnapshot() ?? JSON.parse(await readFile(path, 'utf8'));
+    return await operation(snapshot, async () => {
+      // Derive the public copy from the committed snapshot. Never reimport all
+      // three JSON files on a failed open or a partial SQLite initialization.
+      if (primary && !primary.saveSnapshot(snapshot)) throw new Error('无法保存 SQLite 分类快照');
+      atomicWriteJson(path, primary ? primary.store.loadSnapshot() : snapshot);
+      await writeDataManifest({ root });
+    });
+  } finally {
+    primary?.close();
+    releaseSyncLock(lock);
+  }
 }
 
 export async function runReadmeBackfill({ root = ROOT, now = Date.now, recorder: injectedRecorder, ...options } = {}) {
-  const data = join(root, 'src/data');
-  const lock = join(data, '.sync.lock');
-  if (!acquireSyncLock(lock)) return { stage: 'readme-categories', skipped: 'busy' };
-  let recorder;
-  try {
-    recorder = injectedRecorder ?? createCategoryRecorder(root);
-    const path = join(data, 'github-snapshot.json');
-    const snapshot = JSON.parse(readFileSync(path, 'utf8'));
-    const items = [];
-    let latest;
-    const report = await fillReadmeCategories(snapshot, {
-      cacheDocument: (project, markdown) => cacheCategoryDocument(root, project, markdown),
-      ...options, now,
-      onProgress(progress, item) {
-        latest = progress;
-        if (item) items.push(item);
-        recorder.progress(progress);
-      },
-    });
-    if (!report.attempted) return report;
-    await saveCategorySnapshot(root, snapshot);
-    recorder.finish({ ...latest, at: iso(now()), ...(report.deferredUntil && { deferredUntil: report.deferredUntil }), items });
-    return report;
-  } finally {
-    recorder?.close();
-    releaseSyncLock(lock);
-  }
+  return withCategorySnapshot(root, { stage: 'readme-categories', skipped: 'busy' }, async (snapshot, save) => {
+    const recorder = injectedRecorder ?? createCategoryRecorder(root);
+    try {
+      const items = [];
+      let latest;
+      const report = await fillReadmeCategories(snapshot, {
+        cacheDocument: (project, markdown) => cacheCategoryDocument(root, project, markdown),
+        ...options, now,
+        onProgress(progress, item) {
+          latest = progress;
+          if (item) items.push(item);
+          recorder.progress(progress);
+        },
+      });
+      if (!report.attempted) return report;
+      await save();
+      recorder.finish({ ...latest, at: iso(now()), ...(report.deferredUntil && { deferredUntil: report.deferredUntil }), items });
+      return report;
+    } finally { recorder.close(); }
+  });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
