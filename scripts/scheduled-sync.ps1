@@ -81,6 +81,34 @@ function Update-TaskRegistration {
         Add-Content -LiteralPath (Join-Path $Directory 'task-registration-error.log') -Value $message -Encoding UTF8
     }
 }
+function Invoke-ReadmeCategoryBackfill {
+    param([int]$CollectorExitCode)
+    if ($CollectorExitCode -notin @(0, 2)) { return }
+    $categoryScript = Join-Path $PSScriptRoot 'backfill-readme-categories.mjs'
+    $categoryOutput = Join-Path $logDirectory "$prefix-readme-categories.log"
+    $categoryError = Join-Path $logDirectory "$prefix-readme-categories-error.log"
+    try {
+        if (-not (Test-Path -LiteralPath $categoryScript -PathType Leaf)) { return }
+        # 只认本轮采集器的末条完成事件。守护轮询、忙锁、间隔保护和额度阻塞都可能以 0 退出。
+        $line = Get-Content -LiteralPath $outputLog -Encoding UTF8 -Tail 1
+        if (-not $line -or -not $line.StartsWith('{')) { return }
+        $completion = ConvertFrom-Json -InputObject $line
+        if ($completion.stage -ne 'complete' -or $completion.status -notin @('complete', 'partial') -or [long]$completion.requests -le 0) { return }
+        # 末轮有进度但覆盖未齐也会退出 2，须区分同样返回 2 的限流和执行失败。
+        if ($CollectorExitCode -eq 2 -and ($completion.status -ne 'partial' -or $completion.exitCode -ne 2 -or $completion.rateLimited -ne $false)) { return }
+
+        $worker = Start-Process -FilePath $nodePath -ArgumentList ('"{0}"' -f $categoryScript) -WorkingDirectory $projectRoot -WindowStyle Hidden -RedirectStandardOutput $categoryOutput -RedirectStandardError $categoryError -PassThru
+        $null = $worker.Handle
+        $worker.WaitForExit()
+        $worker.Refresh()
+        if ($null -eq $worker.ExitCode -or $worker.ExitCode -ne 0) {
+            Add-Content -LiteralPath $categoryError -Value ('{0} category backfill exited with code {1}' -f (Get-Date).ToString('o'), $worker.ExitCode) -Encoding UTF8 -ErrorAction SilentlyContinue
+        }
+    } catch {
+        # 解析日志或补齐失败不改变采集退出码，也不阻断本轮发布。
+        Add-Content -LiteralPath $categoryError -Value ('{0} category backfill failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.GetType().Name) -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+}
 $quotedArgs = @('"' + $collectorArgs[0] + '"') + $collectorArgs[1..($collectorArgs.Length - 1)]
 $child = Start-Process -FilePath $nodePath -ArgumentList $quotedArgs -WorkingDirectory $projectRoot -WindowStyle Hidden -RedirectStandardOutput $outputLog -RedirectStandardError $errorLog -PassThru
 try {
@@ -90,11 +118,14 @@ try {
     if ($null -eq $child.ExitCode) { throw '无法读取采集器退出状态' }
     $exitCode = $child.ExitCode
     Update-TaskRegistration -Directory $logDirectory
+    Invoke-ReadmeCategoryBackfill -CollectorExitCode $exitCode
     # 采集结束后重建首屏预计算；失败只记日志，不影响采集结果。
     $precomputeScript = Join-Path $PSScriptRoot 'precompute.mjs'
     if (Test-Path -LiteralPath $precomputeScript) {
         try {
-            & $nodePath $precomputeScript --source auto | Out-Null
+            # 常规采集和历史补齐都会发布 JSON。只读取本轮产物，避免旧的 SQLite 工作副本覆盖榜单。
+            & $nodePath $precomputeScript --source json | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "precompute exited with code $LASTEXITCODE" }
         } catch {
             Add-Content -LiteralPath (Join-Path $logDirectory 'precompute-error.log') -Value ('{0} precompute failed: {1}' -f (Get-Date).ToString('o'), $_.Exception.Message) -Encoding UTF8
         }

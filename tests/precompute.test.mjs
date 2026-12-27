@@ -182,6 +182,25 @@ test('按块目录：块内容拼接与页面 directoryProjects 的排序完全�
   assert.equal(built.index.windowEnd, END);
 });
 
+test('推送历史在完整目录和静态分块中一致，发布时清除过期与未来的记录', async t => {
+  const root = tempRoot(t);
+  const data = fixture();
+  const row = data.snapshot.projects.find(project => project.fullName === 'test/old-fast');
+  row.pushHistory = [iso(NOW - 2 * DAY), iso(NOW - 7 * DAY), iso(NOW + 1)];
+  writeFixture(join(root, 'src/data'), data);
+  const paths = await writePrecomputed({ root, source: 'json', now: NOW, chunkSize: 4 });
+  const directory = JSON.parse(readFileSync(paths.directoryPath, 'utf8'));
+  const index = JSON.parse(readFileSync(paths.directoryIndexPath, 'utf8'));
+  const chunks = paths.directoryChunkPaths.flatMap(path => JSON.parse(readFileSync(path, 'utf8')));
+  assert.ok(directory.projectFields.includes('pushHistory'));
+  assert.ok(index.projectFields.includes('pushHistory'));
+  for (const projects of [directory.projects, chunks]) {
+    const saved = projects.find(project => project.fullName === row.fullName);
+    assert.equal(saved.pushedAt, row.pushedAt);
+    assert.deepEqual(saved.pushHistory, [row.pushedAt, iso(NOW - 2 * DAY)]);
+  }
+});
+
 test('writePrecomputed 写出索引与块，块拼接等于目录页顺序，dry-run 不创建块目录', async t => {
   const root = tempRoot(t);
   writeFixture(join(root, 'src/data'), fixture());
@@ -240,6 +259,45 @@ test('数据库数据源与 JSON 数据源产出一致', { skip: skipSqlite }, a
   assert.ok(result.bytes > 0);
   const auto = await loadDatasets({ root, source: 'auto' });
   assert.equal(auto.source, 'sqlite');
+});
+
+test('陈旧 SQLite 不能让已采集的五个增星榜变空，自动预计算使用同一套最新数据', { skip: skipSqlite }, async t => {
+  const root = tempRoot(t);
+  const dir = join(root, 'src/data');
+  const fresh = fixture();
+  const stale = fixture();
+  // 两边元数据相同。旧库即使刚刚写入、刚尝试过刷新，实际星史仍停在 17 天前。
+  stale.starActivity.status.attemptedAt = iso(NOW);
+  for (const record of Object.values(stale.starActivity.repositories)) {
+    record.fetchedAt = iso(NOW - 17 * DAY);
+    record.weeks.forEach(week => { week.week -= 21 * DAY / 1000; });
+  }
+  stale.history = { 'test/old-fast': { '2026-09-24': 10 } };
+  writeFixture(dir, fresh);
+  const store = await openPulseStore({ root });
+  try {
+    store.saveSnapshot(stale.snapshot);
+    store.saveHistory(stale.history);
+    store.saveActivity(stale.starActivity);
+  } finally { store.close(); }
+  const db = await loadDatasets({ root, source: 'db' });
+  assert.equal(precomputeDashboard(db, { now: NOW }).windowEnd, null);
+  const result = await writePrecomputed({ root, now: NOW });
+  assert.equal(result.source, 'json');
+  assert.equal(result.windowEnd, iso(END));
+  const published = JSON.parse(readFileSync(join(dir, 'precomputed.json'), 'utf8'));
+  assert.equal(published.metrics.weekKnown, fresh.snapshot.projects.length);
+  for (const board of [...published.boards.surge, ...published.boards.newGrowth]) {
+    assert.ok(board.projects.length && board.projects.every(row => Number.isFinite(row[board.field])), board.id);
+  }
+  for (const path of ['directory.json', 'directory/index.json']) {
+    assert.equal(JSON.parse(readFileSync(join(dir, path), 'utf8')).windowEnd, published.windowEnd);
+  }
+  assert.deepEqual((await loadDatasets({ root, now: NOW })).history, fresh.history);
+  const updated = await openPulseStore({ root });
+  try { updated.saveActivity(fresh.starActivity); } finally { updated.close(); }
+  writeFixture(dir, stale);
+  assert.equal((await loadDatasets({ root, now: NOW })).source, 'sqlite', '旧 JSON 也不能盖过新数据库');
 });
 
 test('预计算新鲜度：过期生成时间或过旧统计日界不可用于首屏', () => {

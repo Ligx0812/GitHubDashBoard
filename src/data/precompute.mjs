@@ -4,7 +4,8 @@
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assembleSnapshot, growthWindowEnd } from './github-data.js';
+import { assembleSnapshot, growthWindowEnd, needsCategoryReview } from './github-data.js';
+import { summarizeStarActivity } from './star-activity.js';
 import { BUSINESS_VERTICALS, businessMaintenanceLabel, businessWindowLabel, selectBusinessProjects } from './business-verticals.js';
 
 export const PRECOMPUTED_FILE = 'precomputed.json';
@@ -33,14 +34,25 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const PROJECT_FIELDS = Object.freeze([
   'fullName', 'htmlUrl', 'name', 'description', 'descriptionZh', 'language', 'topics',
   'stars', 'forks', 'openIssues', 'todayStars', 'weekStars', 'monthStars', 'threeDayAdded', 'weekAdded', 'monthAdded',
-  'createdAt', 'pushedAt', 'fetchedAt', 'sampleDate', 'activityWindowEnd', 'activityFetchedAt',
+  'createdAt', 'pushedAt', 'pushHistory', 'fetchedAt', 'sampleDate', 'activityWindowEnd', 'activityFetchedAt',
   'availability', 'category', 'categoryLabel', 'categoryColor', 'categoryTags', 'categoryTagLabels',
+  'categoryOverride', 'categorySource', 'readmeCategory', 'githubId', 'categoryReviewPending',
   'businessTags', 'businessLabels', 'license', 'licenseRisk', 'accelerating', 'accelerationRatio', 'opportunityScore',
 ]);
 
 function trimProject(project) {
   const trimmed = {};
-  for (const field of PROJECT_FIELDS) if (field in project) trimmed[field] = project[field];
+  for (const field of PROJECT_FIELDS) {
+    // Publish identity only for classified or pending README records.
+    // Keep failures and retry bookkeeping out of the directory.
+    if (field === 'categoryReviewPending') continue;
+    if (project.categorySource !== 'readme' && (field === 'readmeCategory' || field === 'githubId')) continue;
+    if (field in project) trimmed[field] = project[field];
+  }
+  if (project.category === 'uncategorized' && needsCategoryReview(project)) {
+    trimmed.categoryReviewPending = true;
+    trimmed.githubId = project.githubId;
+  }
   return trimmed;
 }
 
@@ -170,7 +182,7 @@ export async function loadDatasetsFromJson({ root = ROOT } = {}) {
 
 export async function loadDatasetsFromStore({ root = ROOT } = {}) {
   const { openPulseStore } = await import('./pulse-store.mjs');
-  const store = await openPulseStore({ root });
+  const store = await openPulseStore({ root, readOnly: true });
   try {
     const stats = store.stats();
     if (!stats.projects) throw new Error('SQLite 工作副本为空；先运行 `npm run store import` 或直接用 --source json');
@@ -186,14 +198,40 @@ export async function loadDatasetsFromStore({ root = ROOT } = {}) {
   }
 }
 
-/** auto：数据库存在且有数据时用数据库，否则退回 JSON。 */
-export async function loadDatasets({ root = ROOT, source = 'auto' } = {}) {
+// 只比较可排名的实际观测。文件修改时间、最近尝试时间都可能比最后成功的星史新。
+function rankingFreshness({ snapshot, starActivity }, now) {
+  let cutoff = 0, sampledAt = 0;
+  for (const project of snapshot.projects) {
+    if (project.availability !== 'available') continue;
+    const record = starActivity.repositories?.[project.fullName];
+    if (!record) continue;
+    const data = summarizeStarActivity(record, { now, createdAt: project.createdAt });
+    if (!Number.isFinite(data.weekAdded) && !Number.isFinite(data.monthAdded)) continue;
+    const end = Date.parse(data.activityWindowEnd);
+    if (end < cutoff) continue;
+    const fetched = Date.parse(data.activityFetchedAt);
+    sampledAt = end > cutoff ? fetched : Math.max(sampledAt, fetched);
+    cutoff = end;
+  }
+  return { cutoff, sampledAt, metadata: Date.parse(snapshot.fetchedAt) || 0 };
+}
+
+/** auto 整套选择数据源，避免把一个来源的仓库身份和另一个来源的历史混用。 */
+export async function loadDatasets({ root = ROOT, source = 'auto', now = Date.now() } = {}) {
   if (!['auto', 'db', 'json'].includes(source)) throw new Error(`未知数据源: ${source}`);
   if (source === 'json') return loadDatasetsFromJson({ root });
   if (source === 'db') return loadDatasetsFromStore({ root });
   const { defaultDbPath } = await import('./pulse-store.mjs');
-  try { await stat(defaultDbPath(resolve(root))); return await loadDatasetsFromStore({ root }); }
+  let db, json;
+  try { await stat(defaultDbPath(resolve(root))); db = await loadDatasetsFromStore({ root }); }
   catch { return loadDatasetsFromJson({ root }); }
+  try { json = await loadDatasetsFromJson({ root }); }
+  catch { return db; }
+  if (!Array.isArray(json.snapshot?.projects) || !json.starActivity?.repositories) return db;
+  const a = rankingFreshness(json, now);
+  const b = rankingFreshness(db, now);
+  const difference = a.cutoff - b.cutoff || a.sampledAt - b.sampledAt || a.metadata - b.metadata;
+  return difference > 0 ? json : db;
 }
 
 async function writeFileAtomic(path, text) {
@@ -230,10 +268,11 @@ async function removeStaleChunks(directory, keep) {
  * <root>/src/data/directory/{index.json,chunk-xxx.json}，返回统计信息。
  * dry-run 只计算与报告，不写也不删任何文件。
  */
-export async function writePrecomputed({ root = ROOT, source = 'auto', out = null, now = Date.now(), dryRun = false, chunkSize = DIRECTORY_CHUNK_SIZE } = {}) {
-  const datasets = await loadDatasets({ root, source });
+export async function writePrecomputed({ root = ROOT, source = 'auto', out = null, now = Date.now(), dryRun = false, chunkSize = DIRECTORY_CHUNK_SIZE, categoryReview = false } = {}) {
+  const datasets = await loadDatasets({ root, source, now });
   const data = precomputeDashboard(datasets, { now, includeDirectory: true });
   const { directory, ...precomputed } = data;
+  if (categoryReview) directory.categoryReview = true;
   const text = `${JSON.stringify(precomputed, null, 2)}\n`;
   const path = out ? resolve(out) : join(resolve(root), 'src/data', PRECOMPUTED_FILE);
   const directoryPath = out ? join(dirname(resolve(out)), DIRECTORY_FILE) : join(resolve(root), 'src/data', DIRECTORY_FILE);

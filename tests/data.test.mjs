@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { calculateGrowth, buildTrendSeries } from '../src/data/history.js';
 import {
   assembleSnapshot, selectProjects, licenseRisk, scoreOpportunity, projectFromGitHub,
-  fetchGitHubProjects, loadDashboardData, translateProjects, translateWithProvider,
+  fetchGitHubProjects, fetchReadmeExcerpt, readmeExcerpt, loadDashboardData, translateProjects, translateWithProvider,
   classifyRepository, CATEGORY_VERSION,
 } from '../src/data/github-data.js';
 
@@ -13,6 +13,43 @@ const fixture = (fullName, extra = {}) => ({
   fullName, stars: 120, forks: 15, openIssues: 2, license: 'MIT', category: 'web', categoryVersion: CATEGORY_VERSION,
   fetchedAt: '2026-09-28T11:00:00Z', pushedAt: '2026-09-28T10:00:00Z',
   createdAt: '2026-09-25T00:00:00Z', contributors: null, ...extra,
+});
+
+test('README 摘录保留正文和链接文字，跳过徽章、目录、代码块和提示框', () => {
+  const markdown = [
+    '---', 'title: A very long repository title in the YAML front matter', '---',
+    '# Tool', '[![Badge](https://example.org/status)](https://example.org/ci)', '',
+    '<a href="x"><img alt="Project logo and download buttons"', '   src="badge.svg"></a>', '',
+    '1. [Overview](#overview)', '2. [Installation guide](#install)', '',
+    '> [!TIP]', '> This is a long tip that should not appear in the preview.', '',
+    '```js', 'console.log("not part of the README preview");', '```', '',
+    '## 介绍', '这款工具能把 **Markdown** 文件整理成[离线手册](guide.md)。', '',
+    '可通过 `serve` 在本地预览文档。', '', '第三段不进入摘要，仅在阅读全文时可见。',
+  ].join('\r\n');
+  assert.equal(readmeExcerpt(markdown), '这款工具能把 Markdown 文件整理成离线手册。\n\n可通过 serve 在本地预览文档。');
+  assert.equal(readmeExcerpt('# Demo\n\n~~~sh\nnever run or display this example code'), '');
+  const sentence = '这个工具可以批量同步文档，保留原始目录结构。'.repeat(8);
+  assert.equal(readmeExcerpt(sentence + '很长的正文'.repeat(100)), sentence);
+});
+
+test('预览只读取公开 README 开头，不传凭据，区分正文缺失与请求失败', async () => {
+  const text = '用一条命令将多个数据源合并到一个表格中。';
+  const fetchImpl = async (url, options) => {
+    assert.equal(url, 'https://api.github.com/repos/demo/tool/readme');
+    assert.deepEqual(options.headers, { Accept: 'application/vnd.github.raw+json' });
+    assert.equal(options.credentials, 'omit');
+    const bytes = new TextEncoder().encode(text + '\n\n<!--' + 'x'.repeat(33000) + '-->\n\n不会出现在预览中的后文。');
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(bytes.slice(0, 2));
+      controller.enqueue(bytes.slice(2));
+      controller.close();
+    } }));
+  };
+  assert.equal(await fetchReadmeExcerpt('demo/tool', { fetchImpl }), text);
+  await assert.rejects(fetchReadmeExcerpt('../tool', { fetchImpl }), /无效仓库/);
+  const status = code => ({ fetchImpl: async () => new Response(null, { status: code }) });
+  assert.equal(await fetchReadmeExcerpt('demo/tool', status(404)), '');
+  await assert.rejects(fetchReadmeExcerpt('demo/tool', status(403)), /403/);
 });
 
 test('classification uses domain evidence instead of broad first-match keywords', () => {

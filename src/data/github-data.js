@@ -2,26 +2,13 @@ import { DAY_MS, utcDate, validStarCount, calculateGrowth, buildTrendSeries } fr
 import { emptyStarActivity, summarizeStarActivity, buildAddedTrend } from './star-activity.js';
 import { reconcileRepositoryState } from './repository-state.js';
 import { isExcludedRepository } from './repository-exclusions.js';
+import { CATEGORY_META, CATEGORY_VERSION, classifyRepositoryDetails } from './classification.js';
 import { BUSINESS_VERSION, BUSINESS_VERTICAL_BY_ID, classifyBusinessVerticals, manualBusinessTags } from './business-verticals.js';
+export { CATEGORY_META, CATEGORY_VERSION, classifyRepository, classifyRepositoryDetails } from './classification.js';
 export { refreshStarActivity, mergeStarActivity, emptyStarActivity, buildAddedTrend } from './star-activity.js';
 export { mergeRepositoryStates } from './repository-state.js';
 export { buildTrendSeries } from './history.js';
 
-/** Dashboard categories are weighted local rules, not GitHub's classifications. */
-export const CATEGORY_VERSION = 2;
-export const CATEGORY_META = [
-  { id: 'ai', label: 'AI & 机器学习', color: '#8b5cf6' },
-  { id: 'developer-tools', label: '开发者工具', color: '#22d3ee' },
-  { id: 'web', label: 'Web & 前端', color: '#3b82f6' },
-  { id: 'infra', label: '基础设施', color: '#f59e0b' },
-  { id: 'data', label: '数据与分析', color: '#10b981' },
-  { id: 'mobile', label: '移动开发', color: '#ec4899' },
-  { id: 'security', label: '安全', color: '#ef4444' },
-  { id: 'productivity', label: '效率工具', color: '#f97316' },
-  { id: 'creative', label: '创意与设计', color: '#e879f9' },
-  { id: 'knowledge', label: '知识与学习', color: '#a3e635' },
-  { id: 'uncategorized', label: '未分类', color: '#94a3b8' },
-];
 export const NEW_GROWTH_BOARDS = [
   { id: 'threeDay', days: 3, field: 'threeDayAdded', limit: 10 },
   { id: 'weekly', days: 7, field: 'weekAdded', limit: 10 },
@@ -81,66 +68,43 @@ export function discoverySearchPlan(now = Date.now()) {
   ];
 }
 const CATEGORY_BY_ID = Object.fromEntries(CATEGORY_META.map((category) => [category.id, category]));
+const validCategory = (id) => typeof id === 'string' && Object.hasOwn(CATEGORY_BY_ID, id);
+// Bump when the README extraction or its confidence thresholds change.
+export const README_CATEGORY_VERSION = CATEGORY_VERSION * 100 + 1;
+
+export function currentReadmeCategory(project) {
+  const saved = project.readmeCategory;
+  if (saved?.version !== README_CATEGORY_VERSION || saved.pushedAt !== (project.pushedAt ?? null)
+      || saved.createdAt !== (project.createdAt ?? null)) return null;
+  if (project.githubId || saved.githubId) {
+    if (saved.githubId !== project.githubId) return null;
+  } else if (!project.createdAt || saved.fullName !== project.fullName) return null;
+  return saved;
+}
+
+// Review only inconclusive, current README decisions. A low-confidence model
+// answer is final for this revision, even when the rule retry date arrives.
+export function needsCategoryReview(project) {
+  const record = currentReadmeCategory(project);
+  return record?.status === 'unclear' && record.engine !== 'deepseek'
+    && project.availability === 'available' && !validCategory(project.categoryOverride)
+    && metadataClassification(project).category === 'uncategorized';
+}
+
+// Never promote a previous fallback to a metadata rule on reassembly.
+export function metadataClassification(project) {
+  if (project.categoryVersion === CATEGORY_VERSION && validCategory(project.category)
+      && project.categorySource !== 'readme' && project.categorySource !== 'override') {
+    const tags = Array.isArray(project.categoryTags) ? project.categoryTags : classifyRepositoryDetails(project).tags;
+    return { category: project.category, tags };
+  }
+  return classifyRepositoryDetails(project);
+}
 const FULL_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const numberOrNull = (value) => validStarCount(value) ? value : null;
 const known = (value) => typeof value === 'number' && Number.isFinite(value);
 const isoOrNull = (value) => typeof value === 'string' && value && Number.isFinite(Date.parse(value)) ? value : null;
 const timestampOrNull = (value) => typeof value === 'string' && value.includes('T') ? isoOrNull(value) : null;
-
-const CATEGORY_RULES = [
-  ['ai', [/\b(ai|artificial intelligence|machine learning|deep learning|llm|large language models?|language models?|gpt|chatgpt|transformer|agents?|agentic|mcp|model context protocol|claude|anthropic|openai|deepseek|qwen|kimi|gemini|grok|chatglm|ollama|rag|embeddings?|vector search|diffusion|text-to-image|speech recognition|foundation models?|frontier models?|moe|prompting|inference|fine.?tun\w*|pytorch|tensorflow|hugging ?face|chatbot|copilot|codex)\b/, /人工智能|机器学习|深度学习|大模型|智能体|多模态|模型推理|微调/]],
-  ['security', [/\b(security|vulnerabilit\w*|secrets?|credentials?|sast|dast|scanner|supply.?chain|malware|threat|exploit|pentest|osint|privacy|reverse.?engineer\w*|binary analysis|decompiler|disassembler|ctf|static analysis)\b/, /安全|漏洞|渗透|逆向|密钥|隐私/]],
-  ['mobile', [/\b(android|ios|flutter|react.?native|mobile|carplay)\b/, /安卓|手机|移动端/]],
-  ['data', [/\b(data|analytics|database|sql|spark|airflow|etl|warehouse|olap|pandas|crawler|scraper|scraping|datasets?|visualization|business intelligence|data engineering|data science|time series)\b/, /数据|爬虫|数据集|可视化/]],
-  ['infra', [/\b(kubernetes|docker|terraform|cloud|devops|monitoring|observability|prometheus|grafana|containers?|virtualization|serverless|infrastructure|self.?hosted|homelab|proxy|dns|vmess|vless|trojan|shadowsocks|wireguard|hysteria|mtproto)\b/, /基础设施|云原生|容器|运维|自托管/]],
-  ['web', [/\b(web|frontend|front.?end|react|vue|svelte|next\.?js|css|html|browser|website|webapp|web app|webgpu)\b/, /前端|网页|浏览器/]],
-  ['developer-tools', [/\b(devtools|developer.?tools|code editor|text editor|vim|neovim|vscode|lsp|ide|compiler|formatter|linter|debugger|package(?:\s+and\s+project)?\s+manager|runtime|sdk|api client|code intelligence)\b/, /开发者工具|代码编辑器|包管理器/]],
-  ['productivity', [/\b(productivity|utility|utilities|workflows?|automation|notes?|note.?taking|terminal|cli|desktop|launcher|clipboard|file manager|converter|office|microsoft word|pdf|documents?|spreadsheet|word processor|powerpoint|ppt|excel|mail|calendar|shell prompt|finance)\b/, /效率|工作流|笔记|终端|桌面|剪贴板|文件管理|转换|办公|文档|表格|演示/]],
-  ['creative', [/\b(art|design|designer|photo|photography|image editing|image editor|video editing|video editor|animation|motion graphics|compositing|vector graphics|svg editor|cad|3d graphics|photoshop|illustrator|filmmaking|capcut|screen studio)\b/, /创意|设计|动画|图像|照片|视频编辑|绘画/]],
-  ['knowledge', [/\b(guide|handbook|tutorial|course|book|learning|education|interview|cheatsheet|awesome|curriculum|roadmap|algorithm)\b/, /教程|指南|全书|阅读|学习|笔记|面试|书单|算法/]],
-];
-const CATEGORY_PRIORITY = new Map(CATEGORY_META.map((category, index) => [category.id, index]));
-
-function sourceScore(text, patterns, weight) {
-  if (!text) return 0;
-  const matches = patterns.reduce((count, pattern) => {
-    const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
-    return count + (text.match(new RegExp(pattern.source, flags))?.length || 0);
-  }, 0);
-  return matches ? weight + Math.min(matches - 1, 2) : 0;
-}
-
-/**
- * Weighted domain classification: topics > description > name > language.
- * Language alone is intentionally below the primary threshold; Swift/Kotlin no
- * longer turn every macOS or server-side project into a mobile repository.
- */
-export function classifyRepositoryDetails(repository = {}) {
-  const topics = (Array.isArray(repository.topics) ? repository.topics : []).filter((topic) => typeof topic === 'string').join(' ').toLowerCase();
-  const sources = [
-    [topics, 5],
-    [typeof repository.description === 'string' ? repository.description.toLowerCase() : '', 3],
-    [[repository.name, repository.fullName].filter((value) => typeof value === 'string').join(' ').toLowerCase(), 2],
-    [typeof repository.language === 'string' ? repository.language.toLowerCase() : '', 1],
-  ];
-  const scores = CATEGORY_RULES.map(([id, patterns]) => [
-    id, sources.reduce((total, [text, weight]) => total + sourceScore(text, patterns, weight), 0),
-  ]);
-  const [category, score] = scores.reduce((best, current) => {
-    if (current[1] > best[1]) return current;
-    if (current[1] === best[1] && CATEGORY_PRIORITY.get(current[0]) < CATEGORY_PRIORITY.get(best[0])) return current;
-    return best;
-  }, ['uncategorized', 0]);
-  const primary = score >= 2 ? category : 'uncategorized';
-  const tags = scores.filter(([id, value]) => id !== primary && value >= 3 && value >= score * 0.4)
-    .sort((a, b) => b[1] - a[1] || CATEGORY_PRIORITY.get(a[0]) - CATEGORY_PRIORITY.get(b[0]))
-    .slice(0, 3).map(([id]) => id);
-  return { category: primary, tags, score, scores: Object.fromEntries(scores), version: CATEGORY_VERSION };
-}
-
-export function classifyRepository(repository = {}) {
-  return classifyRepositoryDetails(repository).category;
-}
 
 /** Unknown SPDX identifiers cannot imply permissive commercial terms. */
 export function licenseRisk(license) {
@@ -176,15 +140,15 @@ export function scoreOpportunity(project, now = Date.now()) {
 function normalizeProject(project) {
   const fullName = String(project.fullName || project.id || '');
   if (!FULL_NAME.test(fullName)) return null;
-  const classification = classifyRepositoryDetails(project);
-  const override = CATEGORY_BY_ID[project.categoryOverride] ? project.categoryOverride : null;
-  const storedCurrent = !override && project.categoryVersion === CATEGORY_VERSION && CATEGORY_BY_ID[project.category]
-    ? project.category : null;
-  const category = override || storedCurrent || classification.category;
+  const override = validCategory(project.categoryOverride) ? project.categoryOverride : null;
+  const classification = metadataClassification(project);
+  const saved = !override && classification.category === 'uncategorized' ? currentReadmeCategory(project) : null;
+  const readme = saved?.status === 'classified' && validCategory(saved.category)
+    && saved.category !== 'uncategorized' ? saved : null;
+  const category = override || readme?.category || classification.category;
   const meta = CATEGORY_BY_ID[category];
-  const categoryTags = (storedCurrent === category && Array.isArray(project.categoryTags)
-    ? project.categoryTags.filter((tag) => CATEGORY_BY_ID[tag] && tag !== category)
-    : classification.tags).slice(0, 3);
+  const categoryTags = [...new Set(readme && Array.isArray(readme.tags) ? readme.tags : classification.tags)]
+    .filter(tag => validCategory(tag) && tag !== category && tag !== 'uncategorized').slice(0, 3);
   const storedBusiness = project.businessVersion === BUSINESS_VERSION && Array.isArray(project.businessTags)
     ? project.businessTags.filter((tag) => BUSINESS_VERTICAL_BY_ID[tag]) : null;
   const classifiedBusiness = storedBusiness ?? classifyBusinessVerticals({
@@ -221,7 +185,7 @@ function normalizeProject(project) {
     categoryTags,
     categoryTagLabels: categoryTags.map((tag) => CATEGORY_BY_ID[tag].label),
     categoryVersion: CATEGORY_VERSION,
-    categorySource: override ? 'override' : 'rule',
+    categorySource: override ? 'override' : readme ? 'readme' : 'rule',
     businessTags,
     businessLabels,
     businessVersion: BUSINESS_VERSION,
@@ -466,6 +430,107 @@ export async function loadDashboardData({ signal } = {}) {
 export const refreshDashboardData = loadDashboardData;
 export const snapshotFromProjects = assembleSnapshot;
 
+// 只摘录 README 开头的正文。忽略常见的徽章、导航和代码，结果始终按纯文本展示。
+export function readmeExcerpt(markdown) {
+  const paragraphs = markdown.replace(/\r\n?/g, '\n')
+    .replace(/^---\n[\s\S]*?\n---\s*\n/, '')
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+    .replace(/(?:^|\n) {0,3}(```|~~~)[^\n]*\n[\s\S]*?(?:\n {0,3}\1|$)/g, '\n')
+    .replace(/<(script|style|pre|svg|picture|h[1-6])\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<\/?[a-z][^<>]*>/gi, '')
+    .split(/\n\s*\n/);
+  const excerpts = [];
+  for (const paragraph of paragraphs) {
+    // GitHub 提示框、链接目录和纯图片不作为项目介绍。
+    if (/^\s*>\s*\[!\w+\]/.test(paragraph)) continue;
+    const text = paragraph.split('\n')
+      .filter(line => !/^(?: {4}|\s*(?:#|\||\[.+?\]:|[-=_]{3,}$|https?:\/\/))/.test(line))
+      .filter(line => !/^\s*(?:[-*+]|\d+\.)?\s*\[[^\]]+\]\(#[^)]*\)\s*$/.test(line))
+      .map(line => line
+        .replace(/!\[[^\[\]]*\](?:\([^)]*\)|\[[^\]]*\])?/g, '')
+        .replace(/\[([^\[\]]*)\]\([^)]*\)/g, '$1')
+        .replace(/\*\*|__|`/g, '').replace(/&nbsp;/g, ' ')
+        .replace(/&amp;/g, '&').replace(/^\s*(?:>|[-*+]\s)/, '').trim())
+      .join(' ').replace(/\s+/g, ' ').trim();
+    if (text.length < (/[一-龥]/.test(text) ? 10 : 32) || !/\p{L}/u.test(text) || text.split('|').length > 2) continue;
+    excerpts.push(text);
+    if (excerpts.length === 2 || text.length >= 300) break;
+  }
+  const intro = Array.from(excerpts.join('\n\n'));
+  if (intro.length <= 420) return intro.join('');
+  const prefix = intro.slice(0, 420).join('');
+  const sentence = prefix.match(/^.*[。！？]|^.*[.!?](?=\s)/s)?.[0];
+  return sentence?.length >= 120 ? sentence : prefix.trimEnd() + '…';
+}
+
+/** 仅访问公开文档，不转发会话 Token。自动摘要优先从默认分支读取，避免争用排行接口额度。 */
+export async function fetchPublicReadme(fullName, { fetchImpl = fetch, preferRaw = true, rawOnly = false, rawPath = 'README.md' } = {}) {
+  if (!FULL_NAME.test(fullName) || fullName.split('/').some(part => part === '.' || part === '..')) {
+    throw new Error('无效仓库名称');
+  }
+  const options = {
+    headers: { Accept: 'application/vnd.github.raw+json' },
+    credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(6000),
+  };
+  let response;
+  if (rawOnly) {
+    if (!/^(?:[\w-]+\/){0,6}README(?:[._-][a-z\d-]+)?\.md$/i.test(rawPath) || rawPath.length > 180) {
+      throw new Error('无效 README 路径');
+    }
+    // The caller decides whether to spend API quota. Some mirrors cannot
+    // resolve HEAD and need the literal default branch name instead.
+    for (const ref of ['HEAD', 'main', 'master']) {
+      response = await fetchImpl(`https://raw.githubusercontent.com/${fullName}/${ref}/${rawPath}`,
+        { ...options, redirect: 'error' });
+      if (response.ok) break;
+      await response.body?.cancel();
+      const retry = response.headers.get('retry-after');
+      if ([403, 429].includes(response.status) || (retry && retry !== '0')) {
+        throw Object.assign(new Error('README request deferred'), { status: response.status, retryAfter: retry, deferred: true });
+      }
+      if (response.status === 404 && ref !== 'main') return '';
+      if (response.status !== 404 && response.status < 500) break;
+    }
+    if (/text\/html/i.test(response.headers.get('content-type') || '')) {
+      await response.body?.cancel();
+      throw Object.assign(new Error('Unexpected README response'), { code: 'invalid_document', status: response.status });
+    }
+  } else if (preferRaw) {
+    try {
+      const raw = ref => fetchImpl(`https://raw.githubusercontent.com/${fullName}/${ref}/README.md`, options);
+      response = await raw('HEAD');
+      // 部分 CDN 无法解析 HEAD，先尝试常见的 main 分支，再查询仓库的首选文档。
+      if (response.status >= 500) response = await raw('main');
+    }
+    catch { /* 部分网络不提供 raw 域名，改用公开接口。 */ }
+  }
+  if (!rawOnly && (!response || response.status === 404 || response.status >= 500)) {
+    response = await fetchImpl(`https://api.github.com/repos/${fullName}/readme`, options);
+  }
+  if (response.status === 404) return '';
+  if (!response.ok) throw Object.assign(new Error(`GitHub README HTTP ${response.status}`), { status: response.status });
+  // 大型项目的 README 可能有数 MB，只读前 32 KiB。
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let remaining = 32 * 1024;
+  let markdown = '';
+  try {
+    while (remaining > 0) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      markdown += decoder.decode(value.subarray(0, remaining), { stream: true });
+      remaining -= value.byteLength;
+    }
+  } finally {
+    await reader.cancel();
+  }
+  return markdown;
+}
+
+export async function fetchReadmeExcerpt(fullName, options = {}) {
+  return readmeExcerpt(await fetchPublicReadme(fullName, { ...options, preferRaw: false }));
+}
+
 /** Map only fields actually supplied by GitHub; contributors need a separate API. */
 export function projectFromGitHub(item, fetchedAt) {
   if (item.private === true || ['private', 'internal'].includes(item.visibility)) throw new Error('看板仅接受公开 GitHub 仓库');
@@ -538,9 +603,9 @@ export async function fetchGitHubProjects({ queries = [], token, signal, maxPage
  * is reported so persisted translations can be selectively re-translated
  * when a better provider becomes available later.
  */
-export async function translateWithProvider(text, { signal, timeoutMs = 5000, fetchImpl = fetch } = {}) {
+export async function translateWithProvider(text, { signal, timeoutMs = 5000, fetchImpl = fetch, skipChinese = true } = {}) {
   const original = String(text || '');
-  if (!original.trim() || /[一-龥]/.test(original)) return { text: original, provider: 'none' };
+  if (!original.trim() || (skipChinese && /[一-龥]/.test(original))) return { text: original, provider: 'none' };
   const controller = new AbortController();
   const abort = () => controller.abort(signal?.reason);
   if (signal?.aborted) abort();

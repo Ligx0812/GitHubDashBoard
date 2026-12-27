@@ -51,6 +51,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/sync-github-data.mjs --discover --limit 750 --budget 800 --discovery-pages 2
+      - name: Classify unassigned projects from public READMEs
+        continue-on-error: true
+        run: node scripts/backfill-readme-categories.mjs
       - name: Validate recoverable data
         id: validate
         if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') }}
@@ -71,5 +74,6 @@ jobs:
             src/data/star-history.json
             src/data/star-activity.json
             src/data/data-manifest.json
+            src/data/readme-category-runs.json
             src/data/precomputed.json
           retention-days: 30

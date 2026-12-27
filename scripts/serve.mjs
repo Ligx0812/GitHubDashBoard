@@ -13,6 +13,7 @@ const publicFiles = new Set(['index.html', 'help.html', 'app.js', 'styles.css', 
 const STATIC_DIRECTORY_FILE = /^src\/data\/directory\/(?:index|chunk-\d{3,})\.json$/;
 const isPublicFile = (name) => publicFiles.has(name) || STATIC_DIRECTORY_FILE.test(name);
 publicFiles.add('src/data/push-activity.js');
+publicFiles.add('src/data/classification.js');
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8' };
 // Text assets compress ~6-15x; binary (none here) would be skipped.
 const COMPRESSIBLE = new Set(['.json', '.js', '.css', '.html', '.svg']);

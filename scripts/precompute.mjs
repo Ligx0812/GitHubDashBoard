@@ -13,7 +13,7 @@ src/data/directory/index.json 与 chunk-000.json、chunk-001.json…（每块 ${
 
 选项:
   --root <目录>      仓库根目录（默认脚本所在仓库）
-  --source <来源>    auto（默认，有 SQLite 工作副本时用它）、db、json
+  --source <来源>    auto（默认，按有效增星窗口、采样时间和快照时间选源）、db、json
   --out <文件>       输出文件（默认 <root>/src/data/precomputed.json）
   --dry-run          只计算与报告，不写文件（也不清理旧块）
   --json             以 JSON 输出（默认）`;
