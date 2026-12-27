@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import * as data from '../src/data/github-data.js';
 import * as business from '../src/data/business-verticals.js';
+import * as pushes from '../src/data/push-activity.js';
 import { previousUtcDate } from '../src/data/history.js';
 
 // Execute the actual application module against a minimal rendering sink.
@@ -27,7 +28,7 @@ function element() {
     setAttribute(name, value) { attributes.set(name, value); },
     getAttribute(name) { return attributes.get(name); },
     async emit(name, event = {}) { return handlers.get(name)?.({ target: this, ...event }); },
-    focus() {}, click() {},
+    focus() {}, click() {}, querySelectorAll: () => [],
   };
 }
 
@@ -61,26 +62,28 @@ function officialHistory(projects) {
   }])), status: {} };
 }
 
-async function startApp({ projects, history = {}, starActivity = officialHistory(projects), liveFetch = async () => { throw new Error('offline test'); }, historyFetch = async (_projects, cache) => cache }) {
+async function startApp({ projects, history = {}, starActivity = officialHistory(projects), liveFetch = async () => { throw new Error('offline test'); }, historyFetch = async (_projects, cache) => cache,
+  readmeFetch = async () => '', translateText = async text => text, browser = {} }) {
   const elements = new Map();
   const get = (selector) => { if (!elements.has(selector)) elements.set(selector, element()); return elements.get(selector); };
-  const document = { body: element(), hidden: false, querySelector: get, querySelectorAll: () => [], addEventListener() {} };
+  const document = { ...element(), body: element(), querySelector: get, querySelectorAll: () => [] };
   const storage = { getItem: () => null, setItem() {}, removeItem() {} };
   let fetchLive = liveFetch;
   let fetchHistory = historyFetch;
   let loadSaved = async () => data.assembleSnapshot(structuredClone(projects), { history: structuredClone(history), starActivity, source: 'cached' });
   const window = {};
   const context = vm.createContext({
-    ...data, ...business, document, window, sessionStorage: storage, localStorage: storage,
+    ...data, ...business, ...pushes, document, window, sessionStorage: storage, localStorage: storage,
     loadDashboardData: (...args) => loadSaved(...args), fetchGitHubProjects: (...args) => fetchLive(...args),
-    refreshStarActivity: (...args) => fetchHistory(...args),
+    refreshStarActivity: (...args) => fetchHistory(...args), fetchReadmeExcerpt: readmeFetch, translateText,
     AbortController, setTimeout: (fn, ms) => setTimeout(fn, ms)?.unref?.() ?? 1, clearTimeout: (id) => clearTimeout(id), setInterval: () => 1,
+    ...browser,
   });
   await vm.runInContext(`(async () => { ${source}\n })()`, context, { filename: 'app.js' });
   await nextTurn(); // Let the application's initial automatic refresh settle.
   // The original regressions below explicitly exercise the retained net mode.
   assert.equal(get('#refreshButton').disabled, false);
-  return { get, app: window.githubPulse, setFetch: (fetcher) => { fetchLive = fetcher; }, setLoad: (loader) => { loadSaved = loader; }, setHistoryFetch: (fetcher) => { fetchHistory = fetcher; } };
+  return { get, document, app: window.githubPulse, setFetch: (fetcher) => { fetchLive = fetcher; }, setLoad: (loader) => { loadSaved = loader; }, setHistoryFetch: (fetcher) => { fetchHistory = fetcher; } };
 }
 const rowCount = (html) => (html.match(/class="repo-row"/g) || []).length;
 
@@ -135,9 +138,10 @@ test('repository directory carries a persistent three-year scope hint', async ()
   assert.match(directory, /scope-badge/);
 });
 
-test('UI renders four annual Top30 sections and excludes old fast-growing projects from new boards', async () => {
+test('年度总星榜默认只展示今年，切换年份、筛选及刷新后只渲染所选年的 Top 30', async () => {
   const fresh = fixtures(35);
   const year = new Date().getUTCFullYear();
+  fresh.projects.forEach(p => { p.createdAt = `${year}-01-01T00:00:00Z`; });
   const annual = fixtures(35, { prefix: 'annual', baseStars: 90000 });
   annual.projects.forEach(p => { p.createdAt = `${year - 1}-06-01T00:00:00Z`; });
   const old = fixtures(1, { prefix: 'old', baseStars: 1000000 });
@@ -147,13 +151,36 @@ test('UI renders four annual Top30 sections and excludes old fast-growing projec
   assert.ok(!ui.get('#newBoardTable').innerHTML.includes('test/old-0'));
   // 已收录的成熟工程仍可进入飙升榜；三年范围外的工程由统一入口剔除。
   assert.ok(ui.get('#surgeBoardTable').innerHTML.includes('test/old-0'));
-  const html = ui.get('#yearlyBoard').innerHTML;
-  assert.equal((html.match(/<details class="yearly-group"/g) || []).length, 4);
-  assert.equal(rowCount(html), 60);
-  assert.ok(html.includes(`data-year="${year - 3}"`));
-  assert.ok(!html.includes(`data-year="${year - 4}"`));
-  assert.ok(html.includes('test/annual-34'));
-  assert.ok(!html.includes('test/annual-0<'));
+  const tabs = ui.get('#yearlyTabs');
+  const board = ui.get('#yearlyBoard');
+  const chooseYear = value => tabs.emit('click', { target: { closest: () => ({ dataset: { year: String(value) } }) } });
+  const checkYear = (expected, count) => {
+    assert.equal((tabs.innerHTML.match(/aria-pressed="true"/g) || []).length, 1);
+    assert.match(tabs.innerHTML, new RegExp(`data-year="${expected}"[^>]+aria-pressed="true"`));
+    assert.deepEqual([...board.innerHTML.matchAll(/data-year="(\d+)"/g)].map(m => Number(m[1])), [expected]);
+    assert.doesNotMatch(board.innerHTML, /<details class="yearly-group"/);
+    assert.equal(rowCount(board.innerHTML), count);
+  };
+  assert.deepEqual([...tabs.innerHTML.matchAll(/data-year="(\d+)"/g)].map(m => Number(m[1])), data.recentYears());
+  checkYear(year, 30);
+  assert.ok(board.innerHTML.includes('test/web-34'));
+  assert.ok(!board.innerHTML.includes('test/annual-'));
+  await chooseYear(year - 1);
+  checkYear(year - 1, 30);
+  assert.ok(board.innerHTML.includes('test/annual-34'));
+  assert.ok(!board.innerHTML.includes('test/web-'));
+  assert.ok(!board.innerHTML.includes('test/annual-0<'));
+  await ui.app.refresh({ silent: true });
+  checkYear(year - 1, 30);
+  ui.get('#searchInput').value = 'test/web-';
+  await ui.get('#searchInput').emit('input');
+  await new Promise(resolve => setTimeout(resolve, 220));
+  checkYear(year - 1, 0);
+  assert.ok(board.innerHTML.includes(`${year - 1} 年暂无符合筛选`));
+  await chooseYear(year);
+  checkYear(year, 30);
+  await chooseYear(year - 4);
+  checkYear(year, 30);
 });
 
 test('browser refresh discovers three recent cohorts and rotates one of four annual cohorts per batch', async () => {
@@ -180,9 +207,10 @@ test('a real API-shaped repository with null contributors completes all renderin
 
 test('external descriptions remain escaped text in every repository row', async () => {
   const fixture = fixtures();
+  fixture.projects[0].pushedAt = fixture.projects[0].fetchedAt = new Date().toISOString();
   fixture.projects[0].description = '<img src=x onerror="alert(1)"> & <script>bad()</script>';
   fixture.projects[0].language = '"><img src=x>';
-  const ui = await startApp(fixture);
+  const ui = await startApp({ ...fixture, browser: { window: { location: { hash: '#activity' } } } });
   for (const selector of ['#repositoryTable', '#newBoardTable', '#surgeBoardTable', '#activityList', '#opportunityTable']) {
     const html = ui.get(selector).innerHTML;
     assert.ok(html.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;'));
@@ -207,13 +235,14 @@ test('monthly new-project tab uses official additions across period changes', as
   assert.equal(rowCount(ui.get('#newBoardTable').innerHTML), 10);
 });
 
-test('category filtering precedes top-N selection even when global leaders are another category', async () => {
+test('领域筛选在榜单排名之前生效，独立数据概览始终统计全部已核验工程', async () => {
   const web = fixtures(12);
   const ai = fixtures(12, { category: 'ai', prefix: 'ai', baseStars: 100000 });
   const ui = await startApp({ projects: [...ai.projects, ...web.projects], history: { ...ai.history, ...web.history } });
   await ui.get('#categoryTabs').emit('click', { target: { closest: () => ({ dataset: { category: 'web' } }) } });
   await ui.get('#newExpand').emit('click');
-  assert.equal(ui.get('#trackedCount').textContent, '12');
+  assert.equal(ui.get('#trackedCount').textContent, '24');
+  assert.equal(rowCount(ui.get('#repositoryTable').innerHTML), 12);
   assert.equal(rowCount(ui.get('#newBoardTable').innerHTML), 10);
   assert.ok(ui.get('#newBoardTable').innerHTML.includes('test/web-11'));
   assert.ok(!ui.get('#newBoardTable').innerHTML.includes('test/ai-'));
@@ -243,6 +272,166 @@ test('persisted Chinese descriptions render by default with the original preserv
   assert.ok(html.includes('一个公开的仓库'));
   assert.ok(html.includes('机器翻译'));
   assert.ok(html.includes('title="A public repository"'));
+});
+
+test('简介突出真实主题，展开时保留全部主题和即时翻译前的原文', async () => {
+  const fixture = fixtures();
+  Object.assign(fixture.projects[0], {
+    language: 'Python', topics: ['python', 'cli', 'CLI', 'self-hosted', 'docker', 'react', 'rag', '<img src=x>'],
+    originalDescription: 'Organize notes with Docker.', description: '使用 Docker 整理笔记。',
+  });
+  const ui = await startApp(fixture);
+  for (const selector of ['#repositoryTable', '#newBoardTable', '#surgeBoardTable', '#yearlyBoard']) {
+    const html = ui.get(selector).innerHTML;
+    assert.ok(html.includes('title="Organize notes with Docker."'));
+    assert.equal(html.split('使用 Docker 整理笔记。').length, 2);
+    assert.ok(html.includes('仓库主题</span>命令行工具 · 自托管 · React · 检索增强生成'));
+    assert.ok(html.includes('全部主题</span>python · cli · self-hosted · docker · react · rag · &lt;img src=x&gt;'));
+    assert.ok(html.includes('最近推送 ' + fixture.projects[0].pushedAt.slice(0, 10)));
+    assert.ok(!html.includes('<img'));
+  }
+});
+
+test('缺少简介和推送记录时不推断功能，也不虚构维护时间', async () => {
+  const fixture = fixtures();
+  Object.assign(fixture.projects[0], { description: '  ', pushedAt: null, topics: [] });
+  const ui = await startApp(fixture);
+  const html = ui.get('#repositoryTable').innerHTML;
+  assert.match(html, /未填写简介/);
+  assert.doesNotMatch(html, /最近推送|仓库主题|机器翻译/);
+  assert.match(html, /https:\/\/github.com\/test\/web-0#readme/);
+});
+
+test('概览和补齐历史不触发隐藏工程的摘要请求，切回榜单保留筛选和展开状态', async () => {
+  const handlers = new Map();
+  const location = { hash: '#overview' };
+  let visibility;
+  const requests = [];
+  const ui = await startApp({ ...fixtures(12), browser: {
+    window: { location, addEventListener(type, listener) { handlers.set(type, listener); } },
+    AbortSignal,
+    IntersectionObserver: class {
+      constructor(callback) { visibility = callback; }
+      observe() {}
+      unobserve() {}
+    },
+    async fetch(url) {
+      if (url.startsWith('./api/readme-summary?')) requests.push(url);
+      return { ok: false, status: 404 };
+    },
+  } });
+  const go = hash => { location.hash = hash; handlers.get('hashchange')(); };
+  assert.equal(ui.get('#overview').hidden, false);
+  assert.equal(ui.get('#boardsView').hidden, true);
+  assert.equal(ui.get('.search-box').hidden, true);
+  assert.equal(ui.get('.breadcrumb strong').textContent, '数据概览');
+  go('#surging');
+  ui.get('#searchInput').value = 'test/web';
+  await ui.get('#surgeExpand').emit('click');
+  assert.equal(ui.get('#surgeExpand').getAttribute('aria-expanded'), 'true');
+  const target = { ...element(), isConnected: true, dataset: { project: 'test/web-0', version: 'test/web-0|v1' } };
+  visibility([{ target, isIntersecting: true }]);
+  go('#summaryHistory');
+  assert.equal(ui.get('#overview').hidden, false);
+  assert.equal(ui.get('#boardsView').hidden, true);
+  visibility([{ target: { ...target }, isIntersecting: true }]);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(requests, []);
+  go('#rankings');
+  assert.equal(ui.get('#overview').hidden, true);
+  assert.equal(ui.get('#boardsView').hidden, false);
+  assert.equal(ui.get('.search-box').hidden, false);
+  assert.equal(ui.get('.breadcrumb strong').textContent, '新建工程榜');
+  assert.equal(ui.get('#searchInput').value, 'test/web');
+  assert.equal(ui.get('#surgeExpand').getAttribute('aria-expanded'), 'true');
+});
+
+test('无需展开即可看到中文摘要，跳过快速滚过的工程，跨榜单复用同一请求', async () => {
+  let visibility;
+  const requests = [];
+  const ui = await startApp({ ...fixtures(2), browser: {
+    AbortSignal,
+    IntersectionObserver: class {
+      constructor(callback) { visibility = callback; }
+      observe() {}
+      unobserve() {}
+    },
+    async fetch(url, options) {
+      if (!url.startsWith('./api/readme-summary?')) return { ok: false, status: 404 };
+      requests.push([url, options.headers['X-Pulse-Summary'], options.credentials]);
+      return Response.json({ purpose: '从文档构建索引。', features: ['解析 <img>', '离线搜索'], scenarios: ['团队知识库'], source: 'deepseek' });
+    },
+  } });
+  const html = ui.get('#repositoryTable').innerHTML;
+  assert.match(html, /class="repo-name"[\s\S]*?class="repo-summary"[\s\S]*?<details class="repo-extra"/);
+  function row(project) {
+    const badge = element();
+    return { ...element(), isConnected: true, dataset: { project, version: project + '|v1' },
+      badge, parentElement: { querySelector: () => badge } };
+  }
+  const first = row('test/web-0'), second = row('test/web-0'), skipped = row('test/web-1');
+  visibility([first, second, skipped].map(target => ({ target, isIntersecting: true })));
+  visibility([{ target: skipped, isIntersecting: false }]);
+  assert.equal(requests.length, 0);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(requests, [['./api/readme-summary?repo=test%2Fweb-0', '1', 'omit']]);
+  assert.match(first.innerHTML, /工程用途.*从文档构建索引。.*核心功能.*解析 &lt;img&gt; · 离线搜索.*适用场景.*团队知识库/);
+  assert.equal(first.badge.textContent, 'DeepSeek 总结');
+  assert.equal(second.innerHTML, first.innerHTML);
+  assert.equal(skipped.innerHTML, '');
+});
+
+test('跨榜单展开同一仓库只读一次 README，翻译按需触发并可切回原文', async () => {
+  const original = '工具箱 converts local files to documents. <img src=x>';
+  let requests = 0, translations = 0;
+  const ui = await startApp({
+    ...fixtures(), readmeFetch: async () => { requests++; return original; },
+    translateText: async (text, options) => { assert.equal(options.skipChinese, false); translations++; return '将本地文件转换为文档。'; },
+  });
+  assert.equal(requests, 0);
+  async function expand(scope, row) {
+    const target = { open: true, matches: () => true, dataset: { key: scope + ':test/web-0', project: 'test/web-0' },
+      querySelector: selector => ui.get(row + selector) };
+    await ui.document.emit('toggle', { target });
+  }
+  await expand('directory', 'directory');
+  await expand('surge', 'surge');
+  await nextTurn();
+  assert.equal(requests, 1);
+  assert.equal(translations, 0);
+  const output = ui.get('directory.repo-readme');
+  const button = ui.get('directory.readme-translate');
+  assert.equal(output.textContent, original);
+  assert.equal(output.innerHTML, '');
+  await button.onclick();
+  assert.equal(output.textContent, '将本地文件转换为文档。');
+  await expand('directory', 'redrawn');
+  await nextTurn();
+  assert.equal(ui.get('redrawn.repo-readme').textContent, '将本地文件转换为文档。');
+  assert.equal(ui.get('surge.repo-readme').textContent, original);
+  await ui.get('redrawn.readme-translate').onclick();
+  assert.equal(ui.get('redrawn.repo-readme').textContent, original);
+  assert.equal(translations, 1);
+});
+
+test('无简介时用已取得的 README 补充预览，读取失败时保留原有内容', async () => {
+  for (const offline of [false, true]) {
+    const fixture = fixtures();
+    fixture.projects[0].description = '';
+    const text = '用来在仓库间同步项目说明的工具。';
+    const ui = await startApp({ ...fixture, readmeFetch: async () => {
+      if (offline) throw new Error('offline');
+      return text;
+    } });
+    const intro = element();
+    intro.textContent = '仓库未填写简介。';
+    const target = { open: true, matches: () => true, dataset: { key: 'directory:test/web-0', project: 'test/web-0' },
+      querySelector: ui.get, parentElement: { querySelector: () => intro } };
+    await ui.document.emit('toggle', { target });
+    await nextTurn();
+    assert.equal(intro.textContent, offline ? '仓库未填写简介。' : 'README 摘录 · ' + text);
+    if (offline) assert.match(ui.get('.repo-readme').textContent, /暂时无法读取/);
+  }
 });
 
 test('repository rows expose primary and secondary classification labels', async () => {
@@ -434,7 +623,7 @@ test('首屏先渲染预计算，全量数据到达后替换', async () => {
   const pendingLoad = new Promise((resolveLoad) => { release = resolveLoad; });
   const fetchStub = async (url) => String(url).includes('precomputed')
     ? { ok: true, json: async () => precomputed } : { ok: false, status: 404 };
-  const context = vm.createContext({ ...data, ...business, document, window: {}, sessionStorage: storage, localStorage: storage,
+  const context = vm.createContext({ ...data, ...business, ...pushes, document, window: {}, sessionStorage: storage, localStorage: storage,
     fetch: fetchStub, loadDashboardData: () => pendingLoad,
     fetchGitHubProjects: async () => { throw new Error('offline'); }, refreshStarActivity: async (_projects, cache) => cache,
     AbortController, setTimeout: (fn, ms) => setTimeout(fn, ms)?.unref?.() ?? 1, clearTimeout, setInterval: () => 1 });
@@ -460,7 +649,7 @@ function serverLiteHarness(precomputed, api) {
     const target = String(url);
     requests.push(target);
     const parsed = new URL(target, 'http://localhost');
-    if (parsed.pathname.endsWith('/precomputed.json')) return { ok: true, json: async () => precomputed };
+    if (parsed.pathname.endsWith('/precomputed.json')) return { ok: true, json: async () => structuredClone(precomputed) };
     if (parsed.pathname.endsWith('/api/directory') || parsed.pathname.endsWith('/api/boards')) return api(parsed);
     if (parsed.pathname.endsWith('/directory.json')) {
       return { ok: true, json: async () => ({ schemaVersion: 1, generatedAt: precomputed.generatedAt, projects: [
@@ -469,7 +658,7 @@ function serverLiteHarness(precomputed, api) {
     }
     return { ok: false, status: 404 };
   };
-  const context = vm.createContext({ ...data, ...business, document, window: {}, sessionStorage: storage, localStorage: storage,
+  const context = vm.createContext({ ...data, ...business, ...pushes, document, window: element(), sessionStorage: storage, localStorage: storage,
     fetch: fetchStub, loadDashboardData: async () => { state.loadSaved += 1; throw new Error('不应进入全量模式'); },
     fetchGitHubProjects: async () => { throw new Error('offline'); }, refreshStarActivity: async (_projects, cache) => cache,
     AbortController, setTimeout: (fn, ms) => setTimeout(fn, ms)?.unref?.() ?? 1, clearTimeout, setInterval: () => 1 });
@@ -548,6 +737,156 @@ test('服务端精简模式只用接口渲染，目录分页与筛选改走 API'
   await get('#searchInput').emit('input');
   await new Promise(resolve => setTimeout(resolve, 200));
   assert.ok(requests.some(url => url.includes('/api/boards') && url.includes('query=star')));
+  // 采集状态轮询只在有新发布版本时更新榜单，同时沿用正在查看的第 2 页和搜索词。
+  await get('#loadMore').emit('click'); await nextTurn();
+  const oldRequests = requests.length;
+  await context.window.emit('pulse:published', { detail: nowIso });
+  assert.equal(requests.length, oldRequests);
+  precomputed.generatedAt = new Date(Date.parse(nowIso) + 30000).toISOString();
+  precomputed.metrics.weekKnown = 41;
+  await context.window.emit('pulse:published', { detail: precomputed.generatedAt });
+  await nextTurn();
+  assert.match(get('#growthCoverage').textContent, /41 \/ 42/);
+  assert.equal(get('#pageStatus').textContent, '第 2 / 2 页');
+  assert.ok(requests.slice(oldRequests).some(url => url.includes('page=2') && url.includes('category=ai') && url.includes('query=star')));
+  assert.ok(get('#surgeBoardTable').innerHTML.includes('api/surge-ai-star'));
+});
+
+test('扩展菜单分别展示年度总星榜、商机研究和每日更新，更新明细按需加载且可重试', async () => {
+  const generatedAt = new Date().toISOString();
+  const precomputed = {
+    schemaVersion: 1, generatedAt,
+    metrics: { tracked: 42, pushes: 42, newToday: 42, weekKnown: 0, lastUpdated: generatedAt },
+    boards: { surge: [], newGrowth: [], yearly: [], opportunity: [] },
+  };
+  const projects = Array.from({ length: 42 }, (_, i) => ({
+    fullName: `demo/project-${i}`, stars: i, pushedAt: generatedAt, activityPushedAt: generatedAt, availability: 'available',
+  }));
+  let failNext = true;
+  const { get, requests, context, ready } = serverLiteHarness(precomputed, url => {
+    if (url.pathname === '/api/boards') return Response.json({
+      schemaVersion: 1, surgeBoards: [], newGrowthBoards: [], yearlyTop30: [], opportunity: [], business: [],
+    });
+    const page = Number(url.searchParams.get('page'));
+    const pageSize = Number(url.searchParams.get('pageSize'));
+    const sort = url.searchParams.get('sort');
+    if (sort === 'recent' && page === 2 && failNext) { failNext = false; return { ok: false }; }
+    return Response.json({
+      schemaVersion: 1, generatedAt, page, pageSize, sort, date: url.searchParams.get('date'), pages: Math.ceil(projects.length / pageSize),
+      total: projects.length, projects: projects.slice((page - 1) * pageSize, page * pageSize),
+    });
+  });
+  await ready;
+  const pages = ['surging', 'rankings', 'directory', 'business', 'livecommerce', 'overview', 'yearly', 'opportunity', 'activity'];
+  const go = async view => {
+    context.window.location = { hash: '#' + view };
+    await context.window.emit('hashchange');
+    await nextTurn();
+    assert.deepEqual(pages.filter(id => !get('#' + id).hidden), [view]);
+    assert.equal(get('#translateButton').hidden, view !== 'directory');
+    assert.equal(get('#categories').hidden, ['overview', 'business', 'livecommerce'].includes(view));
+  };
+  await go('directory');
+  await get('#loadMore').emit('click');
+  assert.equal(get('#pageStatus').textContent, '第 2 / 3 页');
+  for (const view of ['business', 'livecommerce', 'overview', 'rankings', 'surging', 'yearly', 'opportunity']) await go(view);
+  context.window.history = { replaceState: (_state, _title, hash) => { context.window.location.hash = hash; } };
+  context.window.location.hash = '#more';
+  await context.window.emit('hashchange');
+  assert.equal(context.window.location.hash, '#yearly');
+  assert.deepEqual(pages.filter(id => !get('#' + id).hidden), ['yearly']);
+  assert.equal(get('#boardHeading').textContent, '年度总星榜');
+  assert.equal(get('#viewGroup').textContent, '扩展');
+  assert.equal(requests.some(url => url.includes('sort=recent')), false);
+  await go('activity');
+  const rows = () => rowCount(get('#activityList').innerHTML);
+  assert.deepEqual([...get('#activityTabs').innerHTML.matchAll(/data-date="([^"]+)"/g)].map(m => m[1]), pushes.pushDates());
+  assert.ok(requests.at(-1).includes('date=' + pushes.pushDates()[0]));
+  assert.equal(rows(), 5);
+  await get('#activityExpand').emit('click');
+  assert.equal(rows(), 35);
+  await get('#activityExpand').emit('click');
+  assert.equal(get('#activityExpand').textContent, '重试');
+  assert.equal(rows(), 35);
+  await get('#activityExpand').emit('click');
+  assert.equal(rows(), 42);
+  await go('directory');
+  assert.equal(get('#pageStatus').textContent, '第 2 / 3 页');
+  await go('opportunity');
+  assert.equal(get('#boardHeading').textContent, '商机研究');
+  await go('activity');
+  assert.equal(rows(), 42);
+  await get('#activityExpand').emit('click');
+  assert.equal(rows(), 5);
+});
+
+test('每日更新快速切日时慢请求不能覆盖新日期，换天自动收起且空日不混入其他日期', async () => {
+  const generatedAt = new Date().toISOString();
+  const [today, yesterday, earlier, emptyDay] = pushes.pushDates();
+  const precomputed = { schemaVersion: 1, generatedAt, windowEnd: null, metrics: { tracked: 1 },
+    categories: [], boards: { surge: [], newGrowth: [], yearly: [], opportunity: [] }, business: [] };
+  let release;
+  const { ready, get, context } = serverLiteHarness(precomputed, async url => {
+    if (url.pathname === '/api/boards') return Response.json({
+      schemaVersion: 1, surgeBoards: [], newGrowthBoards: [], yearlyTop30: [], opportunity: [], business: [],
+    });
+    const date = url.searchParams.get('date');
+    if (date === yesterday) await new Promise(resolve => { release = resolve; });
+    const projects = date === emptyDay ? [] : Array.from({ length: 8 }, (_, i) => ({
+      fullName: `demo/${date || 'directory'}-${i}`, stars: 1, availability: 'available', pushedAt: generatedAt,
+      activityPushedAt: date + 'T00:00:00+08:00',
+    }));
+    return Response.json({ schemaVersion: 1, generatedAt, page: 1, pageSize: 35, pages: 1, sort: 'recent',
+      date, projects, total: projects.length });
+  });
+  await ready;
+  context.window.location = { hash: '#activity' };
+  await context.window.emit('hashchange');
+  await nextTurn();
+  const list = get('#activityList');
+  const choose = date => get('#activityTabs').emit('click', { target: { closest: () => ({ dataset: { date } }) } });
+  assert.ok(list.innerHTML.includes(today));
+  await get('#activityExpand').emit('click');
+  assert.equal(rowCount(list.innerHTML), 8);
+  const slow = choose(yesterday);
+  assert.equal(rowCount(list.innerHTML), 0);
+  await choose(earlier);
+  release();
+  await slow;
+  assert.equal(rowCount(list.innerHTML), 5);
+  assert.ok(list.innerHTML.includes(earlier) && !list.innerHTML.includes(yesterday));
+  await choose(emptyDay);
+  assert.equal(rowCount(list.innerHTML), 0);
+  assert.ok(list.innerHTML.includes(emptyDay));
+  assert.equal(get('#activityExpand').hidden, true);
+});
+
+test('每日更新跨北京零点时跟随今天，手动选中历史日期后保留选择', async () => {
+  const [today, yesterday, earlier] = pushes.pushDates();
+  const midnight = Date.parse(today + 'T00:00:00+08:00');
+  let time = midnight - 1;
+  const fixture = fixtures();
+  const project = fixture.projects[0];
+  project.pushedAt = project.fetchedAt = new Date(time).toISOString();
+  project.pushHistory = [new Date(time - 86400000).toISOString()];
+  const ui = await startApp({ ...fixture, browser: {
+    window: { location: { hash: '#activity' } }, pushDates: () => pushes.pushDates(time),
+  } });
+  const active = () => ui.get('#activityTabs').innerHTML.match(/class="category-tab active" data-date="([^"]+)"/)?.[1];
+  assert.equal(active(), yesterday);
+  assert.equal(rowCount(ui.get('#activityList').innerHTML), 1);
+  time = midnight;
+  await ui.document.emit('visibilitychange');
+  assert.equal(active(), today);
+  assert.equal(rowCount(ui.get('#activityList').innerHTML), 0);
+  await ui.get('#activityTabs').emit('click', { target: { closest: () => ({ dataset: { date: earlier } }) } });
+  assert.equal(rowCount(ui.get('#activityList').innerHTML), 1);
+  time += 86400000;
+  await ui.document.emit('visibilitychange');
+  assert.equal(active(), earlier);
+  time += 6 * 86400000;
+  await ui.document.emit('visibilitychange');
+  assert.equal(active(), pushes.pushDates(time)[0]);
 });
 
 test('接口不可用时回退目录文件精简模式', async () => {
@@ -597,7 +936,7 @@ function staticLiteHarness({ precomputed, index, chunks }) {
     return { ok: false, status: 404 };
   };
   const window = { requestIdleCallback: (callback) => { idleCallbacks.push(callback); return idleCallbacks.length; }, cancelIdleCallback: () => {} };
-  const context = vm.createContext({ ...data, ...business, document, window, sessionStorage: storage, localStorage: storage,
+  const context = vm.createContext({ ...data, ...business, ...pushes, document, window, sessionStorage: storage, localStorage: storage,
     fetch: fetchStub, loadDashboardData: async () => { state.loadSaved += 1; throw new Error('不应进入全量模式'); },
     fetchGitHubProjects: async () => { throw new Error('offline'); }, refreshStarActivity: async (_projects, cache) => cache,
     AbortController, setTimeout: (fn, ms) => setTimeout(fn, ms)?.unref?.() ?? 1, clearTimeout, setInterval: () => 1 });

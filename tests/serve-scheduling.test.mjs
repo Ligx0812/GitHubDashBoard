@@ -18,6 +18,7 @@ for (const enabled of [false, true]) {
     mkdirSync(join(root, 'src/data'), { recursive: true });
     writeFileSync(join(root, 'package.json'), '{"type":"module"}');
     writeFileSync(join(root, 'scripts/serve.mjs'), readFileSync(new URL('../scripts/serve.mjs', import.meta.url)));
+    writeFileSync(join(root, 'src/data/push-activity.js'), readFileSync(new URL('../src/data/push-activity.js', import.meta.url)));
     writeFileSync(join(root, 'src/data/github-snapshot.json'), '{}');
     for (const [file, marker] of [['sync-github-data.mjs', 'legacy'], ['sync-scheduled.mjs', 'scheduled']]) {
       writeFileSync(join(root, 'scripts', file), `import fs from 'node:fs';fs.writeFileSync('collector','${marker}');`);

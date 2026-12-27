@@ -1,5 +1,6 @@
-import { CATEGORY_META, NEW_GROWTH_BOARDS, SURGE_BOARDS, growthWindowEnd, selectNewProjectGrowth, selectSurgeProjects, selectYearlyTop30, discoverySearchPlan, assembleSnapshot, fetchGitHubProjects, loadDashboardData, translateProjects, refreshStarActivity, mergeStarActivity, mergeRepositoryStates, emptyStarActivity } from './src/data/github-data.js';
+import { CATEGORY_META, NEW_GROWTH_BOARDS, SURGE_BOARDS, growthWindowEnd, selectNewProjectGrowth, selectSurgeProjects, selectYearlyTop30, discoverySearchPlan, assembleSnapshot, fetchGitHubProjects, fetchPublicReadme, fetchReadmeExcerpt, loadDashboardData, translateProjects, translateText, refreshStarActivity, mergeStarActivity, mergeRepositoryStates, emptyStarActivity } from './src/data/github-data.js';
 import { BUSINESS_VERTICALS, BUSINESS_VERTICAL_BY_ID, businessMaintenanceLabel, businessWindowLabel, selectBusinessProjects } from './src/data/business-verticals.js';
+import { pushDates, selectDailyPushes } from './src/data/push-activity.js';
 
 /* ============================================================
  * 常量
@@ -17,14 +18,25 @@ const BUSINESS_PANELS = Object.freeze({
  * ============================================================ */
 const S = {
   snapshot: null,
+  view: 'surging',
   category: 'all',
   browsePage: 1,
   businessPages: { ecommerce: 1, livecommerce: 1 },
   activityLimit: 5,
+  nextActivityLimit: 5,
+  activityDate: null,
+  activityToday: null,
+  recent: null,
   expandedBoards: { surge: false, new: false },
   openRowDetails: new Set(),
+  readmes: new Map(),
+  summaries: new Map(),
+  visibleSummaries: new Map(),
+  activeSummaries: 0,
   surgeDays: 7,
   newDays: 7,
+  selectedYear: null,
+  yearlyGroups: [],
   busy: false,
   warning: '',
   toastTimer: undefined,
@@ -33,7 +45,6 @@ const S = {
   retryHistoryWithNewToken: false,
   activityLoading: false,
   activityCache: emptyStarActivity(),
-  hasRendered: false,
   discoveryYearCursor: 0,
   searchTimer: undefined,
   liteMode: false,
@@ -82,7 +93,17 @@ const timeAgo = (value) => {
 const safeUrl = (project) => /^[-\w.]+\/[-\w.]+$/.test(project.fullName || '') ? `https://github.com/${project.fullName}` : 'https://github.com/';
 const empty = (message, title = '暂无匹配工程') => `<div class="empty-state"><strong class="empty-title">${esc(title)}</strong><span class="empty-copy">${esc(message)}</span></div>`;
 const renderedMarkup = new WeakMap();
-const markup = (selector, html) => { const element = $(selector); if (renderedMarkup.get(element) !== html) { element.innerHTML = html; renderedMarkup.set(element, html); } };
+function markup(selector, html) {
+  const element = $(selector);
+  if (renderedMarkup.get(element) === html) return;
+  if (summaryObserver) for (const node of element.querySelectorAll('.repo-summary')) {
+    summaryObserver.unobserve(node);
+    cancelSummary(node);
+  }
+  element.innerHTML = html;
+  renderedMarkup.set(element, html);
+  if (summaryObserver) for (const node of element.querySelectorAll('.repo-summary')) summaryObserver.observe(node);
+}
 function toast(message) { clearTimeout(S.toastTimer); $('#toastMessage').textContent = message; $('#toast').classList.add('show'); S.toastTimer = setTimeout(() => $('#toast').classList.remove('show'), 4000); }
 
 /* ============================================================
@@ -121,19 +142,128 @@ function directoryProjects(list) {
 /* ============================================================
  * 单行仓库渲染
  * ============================================================ */
+// 只解释仓库自己标注的主题，不把标签推断为已实现的功能或兼容性承诺。
+const TOPIC_LABELS = new Map(Object.entries({
+  'ai-agents': 'AI 智能体', 'ai-agent': 'AI 智能体', 'agent-skills': '智能体技能', 'coding-agent': '编程智能体',
+  'agent-orchestration': '智能体编排', 'multi-agent': '多智能体', llm: '大语言模型', rag: '检索增强生成',
+  'local-llm': '本地大模型', 'prompt-engineering': '提示词工程', 'text-to-speech': '语音合成',
+  'browser-automation': '浏览器自动化', 'web-scraping': '网页采集', 'data-extraction': '数据提取',
+  'chrome-extension': 'Chrome 扩展', 'desktop-app': '桌面应用', 'cross-platform': '跨平台',
+  'local-first': '本地优先', 'self-hosted': '自托管', cli: '命令行工具', tui: '终端界面',
+  'developer-tools': '开发者工具', 'awesome-list': '资源清单', 'live-commerce': '直播电商',
+  'e-commerce': '电子商务', 'shopping-cart': '购物车', 'order-management': '订单管理',
+  'claude-code': 'Claude Code', 'mcp-server': 'MCP 服务端', mcp: 'MCP', react: 'React', nextjs: 'Next.js',
+  docker: 'Docker', kubernetes: 'Kubernetes', android: 'Android', ios: 'iOS', macos: 'macOS', linux: 'Linux',
+}));
+
+function repoIntro(project) {
+  // 持久化译文存在 descriptionZh，即时翻译把原文移到 originalDescription。
+  const original = project.originalDescription?.trim() || project.description?.trim() || '';
+  const description = project.descriptionZh?.trim() || project.description?.trim() || original;
+  const lowerDescription = description.toLowerCase();
+  const topics = [...new Set((project.topics || []).map(topic => topic.trim().toLowerCase()).filter(Boolean))];
+  const omitted = new Set(['open-source', 'ai', project.name?.toLowerCase(), project.language?.toLowerCase()]);
+  const labels = topics.filter(topic => !omitted.has(topic)).map(topic => TOPIC_LABELS.get(topic) || topic);
+  const preview = [...new Set(labels)].filter(label => !lowerDescription.includes(label.toLowerCase())).slice(0, 4);
+  return { description, original: description !== original ? original : '', preview, topics };
+}
+
+// 仅为进入视口的工程请求摘要，折叠的年度榜、未翻到的目录页不消耗模型名额。
+function cancelSummary(node) {
+  clearTimeout(S.visibleSummaries.get(node));
+  S.visibleSummaries.delete(node);
+}
+
+const summaryObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    cancelSummary(target);
+    if (!isIntersecting || S.view === 'overview' || target.closest?.('[hidden]')) continue;
+    // 跳转锚点或快速滚动时，略过只在屏幕上短暂闪过的仓库。
+    S.visibleSummaries.set(target, setTimeout(() => {
+      S.visibleSummaries.set(target, null);
+      drainSummaries();
+    }, 220));
+  }
+}) : null;
+if (summaryObserver) document.addEventListener('visibilitychange', drainSummaries);
+
+async function loadSummary(fullName) {
+  const response = await fetch(`./api/readme-summary?repo=${encodeURIComponent(fullName)}`, {
+    headers: { 'X-Pulse-Summary': '1' }, credentials: 'omit', signal: AbortSignal.timeout(36000),
+  });
+  if (response.status === 204) return null;
+  if (response.ok && response.headers.get('content-type')?.includes('application/json')) return response.json();
+  if (!response.ok && response.status !== 404) throw new Error('摘要服务暂不可用');
+  // 纯静态托管或完整模式下刚发现的仓库，不在浏览器中使用模型密钥。
+  const { summarizeByExtraction } = await import('./src/data/project-summary.js');
+  return summarizeByExtraction(await fetchPublicReadme(fullName), fullName.split('/')[1]);
+}
+
+function summaryMarkup(summary) {
+  if (!summary) return '';
+  const list = items => Array.isArray(items) ? items.filter(item => typeof item === 'string').join(' · ') : '';
+  const fields = [
+    ['purpose', '工程用途', summary.purpose],
+    ['features', '核心功能', list(summary.features)],
+    ['scenarios', '适用场景', list(summary.scenarios)],
+  ];
+  return fields.filter(([, , value]) => typeof value === 'string' && value.trim())
+    .map(([field, label, value]) => `<dt>${label}</dt><dd data-field="${field}">${esc(value)}</dd>`).join('');
+}
+
+async function fillSummary(node) {
+  const { project, version } = node.dataset;
+  let entry = S.summaries.get(version);
+  if (!entry || entry.until <= Date.now()) {
+    entry = { until: Infinity };
+    entry.request = loadSummary(project).catch(() => null).then(summary => {
+      entry.until = Date.now() + (summary?.purpose ? 30 * 60000 : 60000);
+      return summary;
+    });
+    S.summaries.set(version, entry);
+  }
+  const source = node.parentElement.querySelector('.summary-source');
+  const waiting = setTimeout(() => { if (!node.innerHTML) source.textContent = '正在整理 README…'; }, 350);
+  const summary = await entry.request;
+  clearTimeout(waiting);
+  if (!node.isConnected) return;
+  source.textContent = '';
+  if (!summary) return;
+  node.innerHTML = summaryMarkup(summary);
+  if (!node.innerHTML) return;
+  source.textContent = summary.source === 'deepseek' ? 'DeepSeek 总结' : summary.source === 'reviewed' ? 'README 摘要 · 已校对' : 'README 提取';
+}
+
+function drainSummaries() {
+  if (document.hidden || S.view === 'overview') return;
+  for (const [node, timer] of S.visibleSummaries) {
+    if (S.activeSummaries >= 2) break;
+    if (timer !== null) continue;
+    S.visibleSummaries.delete(node);
+    if (!node.isConnected || node.closest?.('[hidden]')) continue;
+    S.activeSummaries++;
+    fillSummary(node).finally(() => { S.activeSummaries--; drainSummaries(); });
+  }
+}
+
 function row(project, index, field = 'stars', scope = 'directory') {
   const detailKey = `${scope}:${project.fullName}`;
   const growth = ['weekStars', 'monthStars', 'threeDayAdded', 'weekAdded', 'monthAdded'].includes(field);
-  const created = validDate(project.createdAt) ? project.createdAt.slice(0, 10) : '创建日期待核验';
-  const sampled = field.endsWith('Added') ? `GitHub 历史 · ${timeAgo(project.activityFetchedAt)} · 统计截至 ${cutoffLabel(project.activityWindowEnd)}` : validDate(project.fetchedAt) ? timeAgo(project.fetchedAt) : project.sampleDate ? `${project.sampleDate} 快照` : '采样时间未知';
+  const created = validDate(project.createdAt) ? `创建于 ${project.createdAt.slice(0, 10)}` : '创建日期待核验';
+  const sampled = field.endsWith('Added') && validDate(project.activityWindowEnd)
+    ? `GitHub 历史 · ${timeAgo(project.activityFetchedAt)} · 统计截至 ${cutoffLabel(project.activityWindowEnd)}`
+    : validDate(project.fetchedAt) ? `仓库采样于 ${timeAgo(project.fetchedAt)}` : project.sampleDate ? `${project.sampleDate} 快照` : '采样时间未知';
   const license = project.license && project.license !== 'NOASSERTION' ? project.license : '许可证未知';
   const risk = project.licenseRisk === 'unknown' || project.licenseRisk === 'risky';
-  // Persisted Chinese description first; the original stays as a tooltip.
-  const displayDescription = project.descriptionZh || project.description || '暂无描述';
-  const translated = Boolean(project.descriptionZh || project.originalDescription);
-  const originalTooltip = translated && project.description ? ` title="${esc(project.description)}"` : '';
+  const intro = repoIntro(project);
+  const version = [project.fullName, project.createdAt, project.pushedAt].join('|');
+  const excerpt = S.readmes.get(version)?.text;
+  const fallback = excerpt ? `README 摘录 · ${excerpt}` : `${created}，仓库未填写简介。`;
+  const originalTooltip = intro.original ? ` title="${esc(intro.original)}"` : '';
+  const pushed = scope !== 'activity' && validDate(project.pushedAt)
+    ? `<span class="repo-push">最近推送 ${esc(project.pushedAt.slice(0, 10))}</span>` : '';
   const categoryChip = project.categoryLabel
-    ? `<span class="category-chip" style="--category-color:${esc(project.categoryColor)}">${esc(project.categoryLabel)}</span>` : '';
+    ? `<span class="category-chip"${project.categorySource === 'readme' ? ' title="根据 README 自动补齐分类"' : ''} style="--category-color:${esc(project.categoryColor)}">${esc(project.categoryLabel)}</span>` : '';
   const businessScope = scope === 'business' || scope === 'livecommerce';
   const businessId = scope === 'livecommerce' ? 'livecommerce' : 'ecommerce';
   const businessIndex = project.businessTags?.indexOf(businessId) ?? -1;
@@ -148,8 +278,23 @@ function row(project, index, field = 'stars', scope = 'directory') {
   const growthLabel = staleGrowth ? `缓存 ${baseGrowthLabel} · 截至 ${cutoffLabel(project.activityWindowEnd)}` : baseGrowthLabel;
   return `<article class="repo-row">
     <span class="repo-rank">${String(index + 1).padStart(2, '0')}</span>
-    <div class="repo-details"><div class="repo-name"><a class="repo-link" href="${esc(safeUrl(project))}" target="_blank" rel="noopener noreferrer">${esc(project.fullName)}</a>${accel}</div><div class="repo-desc"${originalTooltip}>${esc(displayDescription)}</div><div class="repo-meta">${businessChip}${categoryChip}<span class="lang-chip">${esc(project.language || '未知语言')}</span><span class="license-chip ${risk ? 'risky' : ''}">${esc(license)}</span></div>
-      <details class="repo-extra" data-project="${esc(project.fullName)}" data-key="${esc(detailKey)}"${S.openRowDetails.has(detailKey) ? ' open' : ''}><summary aria-label="${esc(project.fullName)} 的详情与原文">详情${translated ? '与原文' : ''}${icon('chevron')}</summary><div class="repo-extra-body"><p>${esc(displayDescription)}</p>${translated && project.description ? `<p>原文：${esc(project.description)}</p>` : ''}${categoryTags ? `<div class="repo-meta">${categoryTags}</div>` : ''}<p class="repo-signals">创建于 ${esc(created)} · 采样于 ${esc(sampled)}${translated ? ' · 机器翻译' : ''} · Forks ${number(project.forks)}</p></div></details>
+    <div class="repo-details">
+      <div class="repo-name"><a class="repo-link" href="${esc(safeUrl(project))}" target="_blank" rel="noopener noreferrer">${esc(project.fullName)}</a>${accel}</div>
+      <dl class="repo-summary" data-project="${esc(project.fullName)}" data-version="${esc(version)}"></dl>
+      <div class="repo-desc"${originalTooltip}${intro.description ? '' : ' data-missing'}>${esc(intro.description || fallback)}</div>
+      ${intro.preview.length ? `<div class="repo-topics"><span>仓库主题</span>${esc(intro.preview.join(' · '))}</div>` : ''}
+      <div class="repo-meta">${businessChip}${categoryChip}<span class="lang-chip">${esc(project.language || '未知语言')}</span><span class="license-chip ${risk ? 'risky' : ''}">${esc(license)}</span>${pushed}${intro.original ? '<span class="desc-source">机器翻译</span>' : ''}<span class="summary-source"></span></div>
+      <details class="repo-extra" data-project="${esc(project.fullName)}" data-key="${esc(detailKey)}"${S.openRowDetails.has(detailKey) ? ' open' : ''}>
+        <summary aria-label="${esc(project.fullName)} 的工程详情与 README">工程详情与 README${icon('chevron')}</summary>
+        <div class="repo-extra-body">
+          <div class="readme-head"><strong>README 摘录</strong><button class="readme-translate" type="button" hidden>翻译摘录</button><a href="${esc(safeUrl(project))}#readme" target="_blank" rel="noopener noreferrer">查看全文 ↗</a></div>
+          <p class="repo-readme" role="status">正在读取公开 README…</p>
+          ${intro.original ? `<p class="repo-original"><span>简介原文</span>${esc(intro.original)}</p>` : ''}
+          ${intro.topics.length ? `<p class="repo-topics"><span>全部主题</span>${esc(intro.topics.join(' · '))}</p>` : ''}
+          ${categoryTags ? `<div class="repo-meta">相关领域 ${categoryTags}</div>` : ''}
+          <p class="repo-signals">${esc(created)} · ${esc(sampled)} · Forks ${number(project.forks)}</p>
+        </div>
+      </details>
     </div>
     <div class="repo-stats">${growth ? `<span class="delta ${project[field] < 0 ? 'negative' : ''}"><span class="delta-label">${growthLabel}</span>${known(project[field]) ? delta(project[field]) : '—'}</span>` : ''}${field === 'opportunityScore' ? `<span class="score-badge">评分 ${number(project.opportunityScore)}</span>` : ''}<span class="stars">${number(project.stars)} Stars</span><span class="forks">${number(project.forks)} Forks</span></div>
   </article>`;
@@ -185,14 +330,97 @@ function renderMetrics(list) {
   $('#provenanceDetails').classList.toggle('has-warning', !!notice);
   $('#provenanceSummary').textContent = notice ? '更新提示 · 查看数据说明' : '数据范围与统计口径';
 }
-function renderActivity(list) {
-  const recent = list.filter((p) => validDate(p.pushedAt) && Date.now() - Date.parse(p.pushedAt) >= 0 && Date.now() - Date.parse(p.pushedAt) <= DAY).sort((a, b) => Date.parse(b.pushedAt) - Date.parse(a.pushedAt));
-  markup('#activityList', recent.slice(0, S.activityLimit).map((p, i) => `<div class="activity-item">${row(p, i, 'stars', 'activity')}<span class="activity-time">最近推送 ${esc(timeAgo(p.pushedAt))}</span></div>`).join('') || empty('当前采样中没有已核验的近 24 小时代码更新；这不代表 GitHub 上没有工程更新。'));
-  $('#activityExpand').hidden = recent.length <= 5;
-  $('#activityExpand').textContent = S.activityLimit >= recent.length ? '收起' : `再显示 ${Math.min(30, recent.length - S.activityLimit)} 个`;
+const pushClock = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+function selectActivityDate(date) {
+  if (date === S.activityDate) return;
+  S.activityDate = date;
+  S.activityLimit = S.nextActivityLimit = 5;
+  S.recent = null;
+  $('#activityExpand').hidden = true;
+  $('#activitySubtitle').textContent = '北京时间 · 正在读取推送记录…';
+  markup('#activityList', '');
 }
-function renderCategories() {
-  const all = (S.snapshot?.projects || []).filter((p) => p.availability === 'available');
+function renderActivityTabs() {
+  const dates = pushDates();
+  // 跟随“今天”跨过零点，手动选择的往日则保留到移出七天范围。
+  if (S.activityDate === S.activityToday || !dates.includes(S.activityDate)) selectActivityDate(dates[0]);
+  S.activityToday = dates[0];
+  const date = S.activityDate;
+  $('#activityTitle').textContent = `${Number(date.slice(5, 7))} 月 ${Number(date.slice(8))} 日代码更新`;
+  markup('#activityTabs', dates.map((day, i) => {
+    const label = i === 0 ? '今天' : day.slice(5).replace('-', '/');
+    return `<button type="button" class="category-tab${day === date ? ' active' : ''}" data-date="${day}" title="${day}" aria-label="${day}${i === 0 ? ' 今天' : ''}" aria-controls="activityList" aria-pressed="${day === date}">${label}</button>`;
+  }).join(''));
+  return date;
+}
+function renderActivity(list, date) {
+  const recent = selectDailyPushes(list, date);
+  renderRecentRows(recent, recent.length);
+}
+function renderRecentRows(recent, total) {
+  S.nextActivityLimit = S.activityLimit >= total ? 5 : S.activityLimit + 30;
+  $('#activitySubtitle').textContent = `北京时间 · 共 ${number(total)} 个工程`;
+  markup('#activityList', recent.slice(0, S.activityLimit).map((p, i) => {
+    const at = p.activityPushedAt;
+    return `<div class="activity-item" data-pushed-at="${esc(at)}">${row(p, i, 'stars', 'activity')}<span class="activity-time">当日推送 <time datetime="${esc(at)}">${pushClock.format(Date.parse(at))}</time></span></div>`;
+  }).join('') || empty(`当前筛选范围内未采集到 ${S.activityDate} 的代码推送。`, '当天暂无推送记录'));
+  const button = $('#activityExpand');
+  button.disabled = false;
+  button.hidden = total <= 5;
+  button.textContent = S.activityLimit >= total ? '收起' : `再显示 ${Math.min(30, total - S.activityLimit)} 个`;
+}
+// 仅在每日更新页读取最近推送，分页独立于工程目录。
+async function loadRecentActivity(list) {
+  if (S.view !== 'activity') return;
+  const date = renderActivityTabs();
+  const button = $('#activityExpand');
+  const unavailable = () => {
+    S.nextActivityLimit = S.activityLimit;
+    $('#activitySubtitle').textContent = '北京时间 · 推送记录暂时无法加载';
+    if (!S.recent?.items.length) markup('#activityList', empty('暂时无法读取每日更新，请稍后重试。', '更新明细不可用'));
+    button.disabled = false;
+    button.hidden = false;
+    button.textContent = '重试';
+  };
+  if (S.staticLite) {
+    const index = S.staticLiteIndex;
+    const loaded = await loadAllStaticChunks();
+    if (S.view !== 'activity' || date !== S.activityDate || !S.staticLite || index !== S.staticLiteIndex) return;
+    if (loaded) renderActivity(loadedStaticProjects(), date); else unavailable();
+    return;
+  }
+  if (!S.serverLite) {
+    if (S.snapshot) renderActivity(list ?? projects(), date);
+    return;
+  }
+  const query = filterQuery();
+  if (!S.recent || S.recent.boards !== S.serverBoards || S.recent.query !== query || S.recent.date !== date) {
+    S.recent = { boards: S.serverBoards, query, date, page: 0, items: [], total: Infinity };
+    button.hidden = true;
+    $('#activitySubtitle').textContent = '北京时间 · 正在读取推送记录…';
+    markup('#activityList', '');
+  }
+  const recent = S.recent;
+  if (recent.loading) return;
+  recent.loading = true;
+  button.disabled = true;
+  try {
+    while (recent.items.length < Math.min(S.activityLimit, recent.total)) {
+      const data = await fetchApiJson(`./api/directory?sort=recent&date=${date}&page=${recent.page + 1}&pageSize=35&${query}`);
+      if (S.view !== 'activity' || recent !== S.recent || !S.serverLite || query !== filterQuery()) return;
+      if (!usableDirectoryPage(data) || data.sort !== 'recent' || data.date !== date || data.page !== recent.page + 1 ||
+          data.projects.some(p => !validDate(p.activityPushedAt)) ||
+          (!data.projects.length && data.total > recent.items.length)) return unavailable();
+      recent.items.push(...data.projects);
+      recent.total = data.total;
+      recent.page++;
+    }
+    renderRecentRows(recent.items, recent.total);
+  } finally { recent.loading = false; }
+}
+function renderCategories(all) {
   const groups = CATEGORY_META.map((meta) => ({ ...meta, count: all.filter((p) => p.category === meta.id).length }));
   markup('#categoryTabs', [{ id: 'all', label: '全部', count: all.length }, ...groups].map((c) => `<button class="category-tab ${c.id === S.category ? 'active' : ''}" data-category="${esc(c.id)}" aria-pressed="${c.id === S.category}">${esc(c.label)} <span>${c.count}</span></button>`).join(''));
 }
@@ -235,7 +463,7 @@ function renderBusinessPanel(verticalId, source = null) {
   const filtered = Boolean($('#searchInput').value.trim());
   $(`#${prefix}NavCount`).textContent = number(total);
   $(`#${prefix}Count`).textContent = filtered ? `${number(list.length)} / 全部 ${number(total)} 个` : `全部 ${number(total)} 个`;
-  $(`#${prefix}Subtitle`).textContent = `近三年创建 · 近两年有维护 · 按 7 日新增排序 · 共 ${number(total)} 个`;
+  $(`#${prefix}Subtitle`).textContent = '近三年创建 · 近两年有维护';
   const windowLabel = source?.windowLabel || businessWindowLabel(Date.now(), vertical.windowYears);
   const maintenanceLabel = source?.maintenanceLabel || businessMaintenanceLabel(Date.now(), vertical.maintenanceYears);
   $(`#${prefix}Note`).textContent = `业务识别基于仓库 topics、描述与名称中的${vertical.description}等关键词；仅展示 ${windowLabel} 之后创建、且 ${maintenanceLabel} 之后有推送维护、当前可访问的已采样工程。覆盖当前样本，不是 GitHub 全站。`;
@@ -276,14 +504,28 @@ function renderRankings(list) {
     S.activityLoading ? '正在获取官方历史，成功记录会即时展示。' : S.activityCache.status?.message || (coverage.candidates || coverage.windowPending ? '新建候选的完整官方历史待补齐；限额时可配置 Token 后重试。' : '当前窗口没有符合筛选条件且历史完整的新建工程。'),
     coverage.candidates || coverage.windowPending ? '新建工程历史待获取' : '暂无匹配的新建工程'));
   markup('#opportunityTable', sorted(list, 'opportunityScore', 10).map((p, i) => row(p, i, 'opportunityScore', 'opportunity')).join('') || empty('研究评分所需的增长或活跃度数据不足，暂不排名。', '等待完整研究数据'));
-  renderYearly(list);
+  renderYearly(selectYearlyTop30(S.snapshot, { category: S.category, query: $('#searchInput').value }));
   renderDirectory(list);
 }
-function renderYearly(list, groups = selectYearlyTop30(S.snapshot, { category: S.category, query: $('#searchInput').value })) {
-  const openYears = new Set($$('#yearlyBoard details[open]').map(element => Number(element.dataset.year)));
-  const initialized = $('#yearlyBoard').dataset.initialized === 'true';
-  markup('#yearlyBoard', groups.map((g, i) => `<details class="yearly-group" data-year="${g.year}" ${initialized ? openYears.has(g.year) ? 'open' : '' : i === 0 ? 'open' : ''}><summary class="yearly-group-head"><strong>${g.year} 年新建工程 <span class="top-badge">TOP 30</span></strong><span>${g.projects.length} / ${g.coverage.eligible} 个</span></summary><p class="panel-note">${i === 0 ? '本年度截至最近成功采样；' : ''}按当前累计 Stars 排序 · 当前筛选 ${g.coverage.candidates} 个该年工程 · ${g.coverage.candidates - g.coverage.eligible} 个总 Stars 待补</p>${g.projects.map((p, index) => row(p, index, 'stars', `year-${g.year}`)).join('') || empty(`${g.year} 年暂无符合筛选且创建日期与总 Stars 已核验的工程。`)}</details>`).join(''));
-  $('#yearlyBoard').dataset.initialized = 'true';
+function renderYearly(groups) {
+  S.yearlyGroups = groups;
+  const currentYear = new Date().getUTCFullYear();
+  const active = groups.find(g => g.year === S.selectedYear) ?? groups.find(g => g.year === currentYear) ?? groups[0];
+  markup('#yearlyTabs', groups.map(({ year }) =>
+    `<button type="button" class="category-tab${year === active.year ? ' active' : ''}" data-year="${esc(year)}" aria-controls="yearlyBoard" aria-pressed="${year === active.year}">${esc(year)} 年</button>`
+  ).join(''));
+  if (!active) {
+    $('#yearlyTitle').textContent = '按创建年份排名';
+    $('#yearlySubtitle').textContent = '暂无年度数据';
+    markup('#yearlyBoard', empty('当前快照没有年度榜单。'));
+    return;
+  }
+  const { year, projects, coverage: { candidates, eligible } } = active;
+  $('#yearlyTitle').textContent = `${year} 年新建工程`;
+  $('#yearlySubtitle').textContent = `按累计 Stars 排序 · ${number(eligible)} / ${number(candidates)} 个可排名`
+    + (candidates > eligible ? ` · ${number(candidates - eligible)} 个待补` : '');
+  const rows = projects.map((p, index) => row(p, index, 'stars', `year-${year}`)).join('');
+  markup('#yearlyBoard', `<div class="yearly-group" data-year="${esc(year)}">${rows || empty(`${year} 年暂无符合筛选且创建日期与总 Stars 已核验的工程。`)}</div>`);
 }
 function renderAll() {
   if (!S.snapshot) return;
@@ -293,22 +535,13 @@ function renderAll() {
   const focusedDetails = document.activeElement?.closest?.('.repo-extra');
   const focusedProject = focusedDetails?.dataset.project;
   const focusedRegion = focusedDetails?.closest('.ranking-table, .activity-list')?.id;
-  // 数据补齐会改变上方榜单高度，保持正在阅读的区域在原位置。
-  const readingAnchor = S.hasRendered && window.scrollY > 0
-    ? $$('.surge-panel, #rankings, #directory, #business, #livecommerce, #morePanel').find(element => element.getBoundingClientRect().bottom > $('.topbar').getBoundingClientRect().bottom)
-    : null;
-  const anchorTop = readingAnchor?.getBoundingClientRect().top;
   S.activityCache = mergeStarActivity(S.activityCache, S.snapshot.starActivity);
   S.snapshot = assembleSnapshot(S.snapshot.projects, { history: S.snapshot.history, starActivity: S.activityCache, fetchedAt: S.snapshot.lastUpdated, source: S.snapshot.source, coverage: S.snapshot.coverage, warning: S.snapshot.warning });
   S.activityCache = S.snapshot.starActivity;
+  const all = S.snapshot.projects.filter((p) => p.availability === 'available');
   const list = projects();
-  renderMetrics(list); renderCategories(); renderActivity(list); renderRankings(list); renderBusiness();
-  if (readingAnchor) {
-    const shift = readingAnchor.getBoundingClientRect().top - anchorTop;
-    if (Math.abs(shift) > 1) window.scrollBy({ top: shift, behavior: 'instant' });
-  }
+  renderMetrics(all); renderCategories(all); void loadRecentActivity(list); renderRankings(list); renderBusiness();
   if (focusedRegion && focusedProject) $$(`#${focusedRegion} .repo-extra`).find(details => details.dataset.project === focusedProject)?.querySelector('summary')?.focus({ preventScroll: true });
-  S.hasRendered = true;
 }
 
 /* ============================================================
@@ -319,6 +552,8 @@ async function refresh({ silent = false } = {}) {
   S.liteMode = false;
   S.serverLite = false;
   S.staticLite = false;
+  S.recent = null;
+  syncViewControls();
   S.staticLiteIndex = null;
   S.staticLiteChunks = new Map();
   S.staticLiteInflight = new Map();
@@ -382,7 +617,9 @@ $('#refreshButton').addEventListener('click', () => {
 });
 function resetBrowsing() { S.browsePage = 1; for (const vertical of BUSINESS_VERTICALS) S.businessPages[vertical.id] = 1; S.activityLimit = 5; S.expandedBoards.surge = false; S.expandedBoards.new = false; }
 $('#searchInput').addEventListener('input', () => { clearTimeout(S.searchTimer); S.searchTimer = setTimeout(() => { resetBrowsing(); refreshView({ boards: true }); }, 150); });
-$('#searchInput').addEventListener('keydown', (event) => { if (event.key === 'Enter') $('#repositoryTable a')?.click(); });
+$('#searchInput').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') $$(`#${S.view} .repo-link`).find(link => link.getClientRects().length)?.click();
+});
 function changePage(direction) {
   if (S.serverLite) return changeServerPage(direction);
   if (S.staticLite) return changeStaticPage(direction);
@@ -415,11 +652,30 @@ for (const vertical of BUSINESS_VERTICALS) {
   $(`#${prefix}Next`).addEventListener('click', () => changeBusinessPage(vertical.id, 1));
   $(`#${prefix}Prev`).addEventListener('click', () => changeBusinessPage(vertical.id, -1));
 }
+$('#activityTabs').addEventListener('click', event => {
+  const date = event.target.closest('[data-date]')?.dataset.date;
+  if (!date || date === S.activityDate || !pushDates().includes(date)) return;
+  selectActivityDate(date);
+  const pending = loadRecentActivity();
+  $('#activityTabs [aria-pressed="true"]')?.focus({ preventScroll: true });
+  return pending;
+});
+function checkActivityDay() {
+  if (!document.hidden && S.view === 'activity' && S.activityToday !== pushDates()[0]) void loadRecentActivity();
+}
+document.addEventListener('visibilitychange', checkActivityDay);
 $('#activityExpand').addEventListener('click', () => {
-  if (S.serverLite || S.staticLite) return; // 精简模式不包含 24 小时活动明细。
-  const count = projects().filter(p => validDate(p.pushedAt) && Date.now() - Date.parse(p.pushedAt) >= 0 && Date.now() - Date.parse(p.pushedAt) <= DAY).length;
-  S.activityLimit = S.activityLimit >= count ? 5 : S.activityLimit + 30;
-  renderActivity(projects());
+  S.activityLimit = S.nextActivityLimit;
+  return loadRecentActivity();
+});
+$('#yearlyTabs').addEventListener('click', event => {
+  const button = event.target.closest('[data-year]');
+  if (!button) return;
+  const year = Number(button.dataset.year);
+  if (!S.yearlyGroups.some(group => group.year === year)) return;
+  S.selectedYear = year;
+  renderYearly(S.yearlyGroups);
+  $('#yearlyTabs [aria-pressed="true"]')?.focus({ preventScroll: true });
 });
 $('#categoryTabs').addEventListener('click', (event) => { const button = event.target.closest('[data-category]'); if (button) { S.category = button.dataset.category; resetBrowsing(); refreshView({ boards: true }).then(() => $(`#categoryTabs [data-category="${S.category}"]`)?.focus({ preventScroll: true })); } });
 $('#surgeTabs').addEventListener('click', (event) => { const button = event.target.closest('[data-days]'); if (!button) return; S.surgeDays = Number(button.dataset.days); S.expandedBoards.surge = false; $$('#surgeTabs .category-tab').forEach((tab) => { const active = tab === button; tab.classList.toggle('active', active); tab.setAttribute('aria-pressed', active); }); renderView(); });
@@ -434,11 +690,76 @@ for (const [key, table, trigger, heading] of [['surge', '#surgeBoardTable', '#su
     else { $(heading).scrollIntoView?.({ block: 'start' }); $(heading).focus({ preventScroll: true }); }
   });
 }
+async function showReadme(details) {
+  const { project, key } = details.dataset;
+  const output = details.querySelector('.repo-readme');
+  const button = details.querySelector('.readme-translate');
+  if (output.dataset.loaded) return;
+  // 同一仓库可能同时出现在榜单和目录。共享正在进行的请求，重绘后也能复用。
+  const version = details.parentElement?.querySelector('.repo-summary')?.dataset?.version || project;
+  let entry = S.readmes.get(version);
+  if (!entry) {
+    const summary = S.summaries.get(version);
+    const request = Promise.resolve(summary?.request).then(result => result?.excerpt ?? fetchReadmeExcerpt(project)).catch(() => {
+      setTimeout(() => S.readmes.delete(version), 60000);
+      return null;
+    });
+    entry = { request, translatedKeys: new Set() };
+    S.readmes.set(version, entry);
+  }
+  const text = await entry.request;
+  if (text === null) {
+    output.textContent = '暂时无法读取 README，可前往 GitHub 查看或稍后重试。';
+    return;
+  }
+  output.dataset.loaded = 'true';
+  output.textContent = text || '未找到可摘录的 README 正文。';
+  if (!text) return;
+  entry.text = text;
+  const missing = details.parentElement?.querySelector('.repo-desc[data-missing]');
+  if (missing) missing.textContent = `README 摘录 · ${text}`;
+  // 英文正文中偶尔含有中文项目名或导航文字，此时仍提供翻译。
+  if ((text.match(/\p{Script=Han}/gu)?.length || 0) > text.length * 0.15) return;
+
+  // 只在点击时发送摘录。译文按仓库复用，各行单独记住用户选择的语言。
+  button.hidden = false;
+  async function displayTranslation() {
+    button.disabled = true;
+    button.textContent = '翻译中…';
+    try {
+      const translation = await entry.translation;
+      if (!translation || translation === text) throw new Error('未返回译文');
+      output.textContent = translation;
+      button.textContent = '机器翻译 · 查看原文';
+    } catch {
+      entry.translation = null;
+      entry.translatedKeys.clear();
+      button.textContent = '重试翻译';
+      toast('摘录翻译暂不可用，已保留原文。');
+    } finally {
+      button.disabled = false;
+    }
+  }
+  button.onclick = () => {
+    if (entry.translatedKeys.delete(key)) {
+      output.textContent = text;
+      button.textContent = '翻译摘录';
+      return;
+    }
+    entry.translatedKeys.add(key);
+    entry.translation ||= translateText(text, { skipChinese: false });
+    return displayTranslation();
+  };
+  if (entry.translatedKeys.has(key)) await displayTranslation();
+}
+
 document.addEventListener('toggle', (event) => {
   const details = event.target;
   if (details.matches?.('.repo-extra')) {
-    if (details.open) S.openRowDetails.add(details.dataset.key);
-    else S.openRowDetails.delete(details.dataset.key);
+    if (details.open) {
+      S.openRowDetails.add(details.dataset.key);
+      showReadme(details);
+    } else S.openRowDetails.delete(details.dataset.key);
   }
 }, true);
 $('#themeToggle').addEventListener('click', () => { const light = document.body.classList.toggle('light'); try { localStorage.setItem('githubPulse.theme', light ? 'light' : 'dark'); } catch {} });
@@ -462,47 +783,66 @@ $('#translateButton').addEventListener('click', async () => {
 });
 
 /* ============================================================
- * 导航（hash / 滚动 / 响应式）
+ * 导航：每个地址只显示一个板块，切换时保留原有列表、分页和展开状态。
  * ============================================================ */
-const viewLabels = { surging: '飙升榜', rankings: '新建工程榜', directory: '工程目录', business: '电商与零售', livecommerce: '直播电商', more: '更多视角' };
-function markNavigation(view) {
+const views = {
+  surging: { label: '飙升榜', group: '工作空间', kicker: 'STAR GROWTH' },
+  rankings: { label: '新建工程榜', group: '工作空间', kicker: 'NEW PROJECTS' },
+  directory: { label: '工程目录', group: '工作空间', kicker: 'PROJECT DIRECTORY' },
+  business: { label: '电商与零售', group: '业务观察', kicker: 'E-COMMERCE & RETAIL' },
+  livecommerce: { label: '直播电商', group: '业务观察', kicker: 'LIVE COMMERCE' },
+  overview: { label: '数据概览', group: '扩展' },
+  yearly: { label: '年度总星榜', group: '扩展', kicker: 'STARS BY CREATION YEAR' },
+  opportunity: { label: '商机研究', group: '扩展', kicker: 'RESEARCH SIGNALS' },
+  activity: { label: '每日更新', group: '扩展', kicker: 'RECENT ACTIVITY' },
+};
+function syncViewControls() {
+  const overview = S.view === 'overview';
+  const directory = S.view === 'directory';
+  const search = !overview && (!S.staticLite || directory);
+  $('.search-box').hidden = !search;
+  $('.overview-back').hidden = !overview;
+  $('#translateButton').hidden = !directory;
+  $('#categories').hidden = !search || S.view === 'business' || S.view === 'livecommerce';
+}
+function syncNavigation() {
+  let hash = window.location?.hash?.slice(1);
+  if (hash === 'trend' || hash === 'more') {
+    hash = hash === 'more' ? 'yearly' : 'surging';
+    window.history?.replaceState(null, '', '#' + hash);
+  }
+  const historyPanel = hash === 'summaryHistory' || hash === 'categoryHistory';
+  const view = historyPanel ? 'overview' : Object.hasOwn(views, hash) ? hash : 'surging';
+  if (S.view !== view) {
+    for (const node of S.visibleSummaries.keys()) cancelSummary(node);
+    S.view = view;
+  }
+  const { label, group, kicker } = views[view];
+  for (const id of Object.keys(views)) $(`#${id}`).hidden = id !== view;
+  $('#boardsView').hidden = view === 'overview';
+  syncViewControls();
+  if (kicker) {
+    $('#boardKicker').textContent = kicker;
+    $('#boardHeading').textContent = label;
+  }
+  $('#viewGroup').textContent = group;
+  $('.breadcrumb strong').textContent = label;
+  $('.skip-link').setAttribute('href', '#' + view);
+  document.title = label + ' · GitHub Pulse';
   $$('.nav-item[data-view]').forEach((item) => {
     const active = item.dataset.view === view;
     item.classList.toggle('active', active);
-    if (active) item.setAttribute('aria-current', 'location'); else item.removeAttribute('aria-current');
+    if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
   });
-  $('.breadcrumb strong').textContent = viewLabels[view];
-}
-function syncNavigation() {
-  const hash = window.location?.hash.slice(1);
-  if (hash === 'trend') window.history?.replaceState(null, '', '#surging');
-  const view = viewLabels[hash] ? hash : 'surging';
-  if (view === 'more') $('#morePanel').open = true;
-  markNavigation(view);
+  if (view === 'activity') void loadRecentActivity();
+  if (!historyPanel) window.scrollTo?.({ top: 0, behavior: 'instant' });
 }
 window.addEventListener?.('hashchange', syncNavigation);
 syncNavigation();
-function alignInitialNavigation() {
-  const view = window.location?.hash.slice(1);
-  if ((S.snapshot || S.serverLite || S.staticLite) && viewLabels[view]) $(`#${view}`).scrollIntoView?.({ block: 'start', behavior: 'instant' });
-}
-window.addEventListener?.('load', () => window.requestAnimationFrame?.(alignInitialNavigation), { once: true });
-// 按实际滚动位置更新导航，不向浏览器历史追加滚动记录。
-if (window.requestAnimationFrame) {
-  let scrollScheduled = false;
-  const updateNavigation = () => {
-    scrollScheduled = false;
-    const offset = $('.topbar').getBoundingClientRect().bottom + 32;
-    let view = 'surging';
-    for (const id of Object.keys(viewLabels)) {
-      if ($(`#${id}`).getBoundingClientRect().top <= offset) view = id;
-    }
-    markNavigation(view);
-  };
-  window.addEventListener('scroll', () => {
-    if (!scrollScheduled) { scrollScheduled = true; window.requestAnimationFrame(updateNavigation); }
-  }, { passive: true });
-}
+// 直接打开板块链接时，避免浏览器的默认锚点定位跳过页标题和筛选项。
+window.addEventListener?.('load', () => window.requestAnimationFrame?.(() => {
+  if (Object.hasOwn(views, window.location.hash.slice(1))) window.scrollTo({ top: 0, behavior: 'instant' });
+}), { once: true });
 if (window.matchMedia) {
   const mobile = window.matchMedia('(max-width: 700px)');
   const updateMetrics = () => { $('#metricsDisclosure').open = !mobile.matches; };
@@ -511,7 +851,7 @@ if (window.matchMedia) {
 }
 const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || '');
 if (!isMac) $('#searchKbd').textContent = 'Ctrl K';
-document.addEventListener('keydown', (event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); $('#searchInput').focus(); } });
+document.addEventListener('keydown', (event) => { if (!$('.search-box').hidden && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); $('#searchInput').focus(); } });
 
 /* ============================================================
  * 启动与对外 API
@@ -522,9 +862,9 @@ function renderPrecomputedSummary(data) {
   $('#newToday').textContent = m.newToday == null ? '—' : number(m.newToday);
   $('#activityCoverage').textContent = m.pushes + '/' + m.tracked + ' 个仓库有已核验的推送时间';
   $('#weeklyStars').textContent = m.weeklyStars == null ? '待获得' : delta(m.weeklyStars);
-  $('#growthCoverage').textContent = number(m.weekKnown) + ' / ' + number(m.tracked) + ' 个工程有完整历史' + (m.tracked ? ' · 覆盖 ' + (m.weekKnown / m.tracked * 100).toFixed(1) + '%' : '');
+  $('#growthCoverage').textContent = '已发布 ' + number(m.weekKnown) + ' / ' + number(m.tracked) + ' 个工程' + (m.tracked ? ' · 覆盖 ' + (m.weekKnown / m.tracked * 100).toFixed(1) + '%' : '');
   $('#growthMetricLabel').textContent = '一周新增 Stars · 截至 ' + cutoffLabel(data.windowEnd);
-  $('#mobileMetricSummary').textContent = compact(m.tracked) + ' 个工程 · 历史覆盖 ' + (m.tracked ? (m.weekKnown / m.tracked * 100).toFixed(1) : '0') + '%';
+  $('#mobileMetricSummary').textContent = compact(m.tracked) + ' 个工程 · 榜单覆盖 ' + (m.tracked ? (m.weekKnown / m.tracked * 100).toFixed(1) : '0') + '%';
   $('#lastUpdated').textContent = m.lastUpdated ? timeAgo(m.lastUpdated) + '采样' : '采样时间未记录';
   $('#footerUpdated').textContent = validDate(m.lastUpdated) ? new Date(m.lastUpdated).toLocaleString('zh-CN', { hour12: false }) : '仅有历史日期，未记录准确时间';
   $('#sidebarUpdated').textContent = m.lastUpdated ? '最近采样 ' + timeAgo(m.lastUpdated) : '采样时间未记录';
@@ -539,7 +879,7 @@ function renderPrecomputedBoards(data) {
   const newConfig = NEW_GROWTH_BOARDS.find(b => b.days === S.newDays) || NEW_GROWTH_BOARDS[1];
   const growth = (data.boards.newGrowth || []).find(b => b.days === S.newDays) || data.boards.newGrowth?.[1];
   if (growth) renderBoard('#newBoardTable', '#newExpand', growth.projects || [], newConfig.field, S.expandedBoards.new, newConfig.limit, empty('正在加载完整数据…'));
-  if (data.boards.yearly) renderYearly([], data.boards.yearly);
+  if (data.boards.yearly) renderYearly(data.boards.yearly);
   if (data.boards.opportunity) markup('#opportunityTable', data.boards.opportunity.slice(0, 10).map((p, i) => row(p, i, 'opportunityScore', 'opportunity')).join(''));
 }
 function renderPrecomputed(data) {
@@ -606,7 +946,7 @@ async function loadLiteData() {
     S.staticLite = false;
     S.serverBoards = null; S.serverDirectory = null; S.serverSeq += 1;
     renderAll();
-    $('#dataStatus').textContent = '已加载精简数据（榜单 + 目录）；点击"刷新数据"获取完整样本与实时刷新。';
+    $('#dataStatus').textContent = '已加载精简数据（榜单和目录）。概览统计全部已核验工程。可在榜单页点击“刷新数据”获取最新样本。';
     return true;
   } catch { return false; }
 }
@@ -732,7 +1072,7 @@ function updateStaticStatus() {
   if (!index) return;
   const loaded = S.staticLiteChunks.size;
   const chunks = index.chunks.length;
-  $('#dataStatus').textContent = `精简目录按块加载（已加载 ${loaded}/${chunks} 块，共 ${number(index.total)} 个工程）。搜索与领域筛选只作用于目录；榜单、业务面板与指标仍为全局预计算视图。点击"刷新数据"获取完整样本与实时刷新。`;
+  $('#dataStatus').textContent = `精简目录按块加载（已加载 ${loaded}/${chunks} 块，共 ${number(index.total)} 个工程）。搜索与领域筛选只作用于目录。榜单、业务观察和概览统计全部已核验工程。可在榜单页点击“刷新数据”获取最新样本。`;
 }
 function renderStaticBusiness() {
   for (const panel of S.precomputed?.business || []) {
@@ -768,6 +1108,8 @@ function staticLitePageProjects() {
 }
 function renderStaticLite() {
   if (!S.precomputed || !S.staticLiteIndex) return;
+  syncViewControls();
+  void loadRecentActivity();
   // 保留已展开的详情行，分块补齐/重绘后不丢失。
   $$('.repo-extra[open]').forEach(details => S.openRowDetails.add(details.dataset.key));
   renderPrecomputedSummary(S.precomputed);
@@ -852,7 +1194,7 @@ async function changeStaticPage(direction) {
  * ============================================================ */
 // 本地 API 可用时不下载 directory.json：榜单/业务由 /api/boards 现算，目录只按页取 /api/directory，
 // 浏览器不保存全量 projects。分页、搜索与领域筛选都改为重新请求接口。
-const SERVER_LITE_STATUS = '已加载服务端精简数据（榜单 + 目录 API）；点击"刷新数据"获取完整样本与实时刷新。';
+const SERVER_LITE_STATUS = '已加载服务端精简数据。采样概览统计已发布快照中的全部已核验工程，不受榜单页的搜索与筛选影响。今日增星进度按已保存的采集批次更新。';
 function filterQuery() {
   // 手写查询串而不是 URLSearchParams：精简模式的启动流程也要在无 Web API 的测试环境中可运行。
   return `category=${encodeURIComponent(S.category)}&query=${encodeURIComponent($('#searchInput').value.trim())}`;
@@ -926,11 +1268,12 @@ function renderServerBusiness() {
 }
 function renderServerLite() {
   if (!S.precomputed || !S.serverBoards || !S.serverDirectory) return;
+  void loadRecentActivity();
   // 保留已展开的详情行，接口到达后重绘不丢失。
   $$('.repo-extra[open]').forEach(details => S.openRowDetails.add(details.dataset.key));
   renderPrecomputedSummary(S.precomputed);
   renderServerRankings();
-  if (S.serverBoards.yearlyTop30) renderYearly([], S.serverBoards.yearlyTop30);
+  if (S.serverBoards.yearlyTop30) renderYearly(S.serverBoards.yearlyTop30);
   markup('#opportunityTable', (S.serverBoards.opportunity || []).slice(0, 10).map((p, i) => row(p, i, 'opportunityScore', 'opportunity')).join('') || empty('研究评分所需的增长或活跃度数据不足，暂不排名。', '等待完整研究数据'));
   renderServerBusiness();
   renderServerDirectory();
@@ -941,16 +1284,22 @@ function renderServerLite() {
   $('#provenanceSummary').textContent = '数据范围与统计口径';
 }
 // 筛选变化（搜索/领域）只重新取当前页目录与榜单，不重新下载整份数据。
-async function loadServerView({ boards = false } = {}) {
+async function loadServerView({ boards = false, publication = false } = {}) {
   if (!S.serverLite) return false;
   const seq = ++S.serverSeq;
-  const [directory, nextBoards] = await Promise.all([
+  const [directory, nextBoards, snapshot] = await Promise.all([
     fetchApiJson(directoryUrl(S.browsePage)),
     boards ? fetchApiJson(boardsUrl()) : null,
+    publication ? fetchApiJson('./src/data/precomputed.json') : null,
   ]);
   if (seq !== S.serverSeq || !S.serverLite) return false;
   const directoryOk = usableDirectoryPage(directory);
   const boardsOk = boards && usableBoards(nextBoards);
+  if (directoryOk && boardsOk && snapshot?.schemaVersion === 1 && snapshot.metrics && precomputedIsFresh(snapshot)
+      && Date.parse(snapshot.generatedAt) > Date.parse(S.precomputed?.generatedAt)) {
+    S.precomputed = snapshot;
+    S.precomputedWindowEnd = snapshot.windowEnd || null;
+  }
   if (!directoryOk && !boardsOk) { $('#pageStatus').textContent = '服务端接口暂不可用，保留当前页。'; return false; }
   if (directoryOk) { S.serverDirectory = directory; S.browsePage = directory.page; }
   if (boardsOk) S.serverBoards = nextBoards;
@@ -992,6 +1341,12 @@ function renderView() {
 }
 
 window.githubPulse = { getSnapshot: () => S.snapshot, getMode: () => S.serverLite ? 'server-lite' : S.staticLite ? 'static-lite' : S.liteMode ? 'lite' : 'full', refresh, setToken };
+// 进度轮询只更新监控区。新榜单发布时沿用当前筛选、页码和展开状态取回新版本。
+window.addEventListener?.('pulse:published', event => {
+  if (S.serverLite && !S.busy && Date.parse(event.detail) > Date.parse(S.precomputed?.generatedAt)) {
+    loadServerView({ boards: true, publication: true });
+  }
+});
 try {
   const precomputed = await applyPrecomputedFirst();
   S.liteMode = false;
@@ -1000,9 +1355,7 @@ try {
   if (!(await loadServerLite(precomputed)) && !(await loadStaticLite(precomputed)) && !(await loadLiteData())) {
     S.snapshot = await loadDashboardData(); S.precomputedWindowEnd = null; renderAll();
   }
-  // 快照就绪后再定位深链接，避免占位内容被榜单撑开后锚点偏移。
-  alignInitialNavigation();
 } catch (error) { S.warning = `快照加载失败：${error.message}`; }
 if (!S.liteMode && !S.serverLite && !S.staticLite) refresh({ silent: true });
 setInterval(() => { if (!document.hidden) { if (S.serverLite) loadServerView({ boards: true }); else if (S.staticLite) reloadStaticLite(); else if (S.liteMode) loadLiteData(); else refresh({ silent: true }); } }, 30 * 60000);
-setInterval(() => { if (S.snapshot && !S.busy) renderAll(); }, 60000);
+setInterval(() => { if (S.snapshot && !S.busy) renderAll(); else checkActivityDay(); }, 60000);

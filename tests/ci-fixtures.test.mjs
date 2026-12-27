@@ -43,6 +43,10 @@ test('CI fixture 生成确定性数据集并构建非空的预计算与目录', 
   const snapshot = readJson(root, 'github-snapshot.json');
   assert.equal(snapshot.schemaVersion, 1);
   assert.equal(snapshot.projects.length, 8);
+  for (const project of snapshot.projects) {
+    assert.equal(project.provenance, 'ci-fixture');
+    assert.equal(project.contributors, null);
+  }
   assert.ok(snapshot.projects.every(project => project.availability === 'available'));
   assert.ok(snapshot.projects.every(project => project.createdAt && project.pushedAt && project.fetchedAt));
   const history = readJson(root, 'star-history.json');

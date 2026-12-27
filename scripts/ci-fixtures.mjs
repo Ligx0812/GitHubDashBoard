@@ -65,6 +65,8 @@ function projectRow({ repo, ageDays, stars, forks, openIssues, language, license
     stars,
     forks,
     openIssues,
+    contributors: null,
+    provenance: 'ci-fixture',
     license,
     createdAt: iso(createdAt),
     pushedAt: iso(now - (2 + index) * HOUR),
