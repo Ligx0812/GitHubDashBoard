@@ -683,7 +683,7 @@ test('服务端精简模式只用接口渲染，目录分页与筛选改走 API'
       availability: 'available', weekAdded: 10 - index, activityWindowEnd: null })) };
   const pageTwo = { ...pageOne, page: 2, projects: pageOne.projects.slice(0, 5).map((project, index) => ({ ...project, fullName: `dir/${15 + index}` })) };
   const boardsFor = (category, query) => ({
-    schemaVersion: 1, windowEnd: null,
+    schemaVersion: 1, generatedAt: precomputed.generatedAt, windowEnd: null,
     surgeBoards: [{ days: 7, field: 'weekAdded', limit: 30, windowEnd: null,
       coverage: { eligible: 2, candidates: 42, pending: 40, accelerating: 0 },
       projects: [{ fullName: `api/surge-${category}-${query || 'none'}`, name: 's', stars: 7, availability: 'available' },
@@ -700,7 +700,7 @@ test('服务端精简模式只用接口渲染，目录分页与筛选改走 API'
   const harness = serverLiteHarness(precomputed, (parsed) => {
     if (parsed.pathname.endsWith('/api/directory')) {
       const page = Number(parsed.searchParams.get('page') || '1');
-      return { ok: true, json: async () => page === 2 ? pageTwo : pageOne };
+      return { ok: true, json: async () => ({ ...(page === 2 ? pageTwo : pageOne), generatedAt: precomputed.generatedAt }) };
     }
     return { ok: true, json: async () => boardsFor(parsed.searchParams.get('category') || 'all', parsed.searchParams.get('query') || '') };
   });
@@ -750,6 +750,113 @@ test('服务端精简模式只用接口渲染，目录分页与筛选改走 API'
   assert.equal(get('#pageStatus').textContent, '第 2 / 2 页');
   assert.ok(requests.slice(oldRequests).some(url => url.includes('page=2') && url.includes('category=ai') && url.includes('query=star')));
   assert.ok(get('#surgeBoardTable').innerHTML.includes('api/surge-ai-star'));
+});
+
+// 目录与榜单由同一目录文件生成，首屏文件单独替换。分别控制三份响应抵达时的版本。
+async function publicationHarness({ staleFirstBoard = false } = {}) {
+  const start = Date.now() - 60000;
+  const stamp = version => new Date(start + version * 1000).toISOString();
+  const precomputed = { schemaVersion: 1, boards: {}, metrics: {} };
+  const revisions = { directory: 1, boards: 1 };
+  function versions(snapshot, directory = snapshot, boards = snapshot) {
+    precomputed.generatedAt = stamp(snapshot);
+    precomputed.metrics.tracked = snapshot;
+    Object.assign(revisions, { directory, boards });
+  }
+  versions(1);
+  let delay;
+  const ui = serverLiteHarness(precomputed, async url => {
+    const directory = url.pathname === '/api/directory';
+    const version = directory ? revisions.directory : staleFirstBoard ? 0 : revisions.boards;
+    if (!directory) staleFirstBoard = false;
+    const common = { schemaVersion: 1, generatedAt: stamp(version) };
+    const projects = [{ fullName: 'test/release-' + version, stars: 10, availability: 'available' }];
+    if (directory) return Response.json({ ...common, total: 1, page: 1, pageSize: 15, pages: 1, projects });
+    if (delay) { const wait = delay; delay = null; await wait; }
+    if (version === null) return { ok: false, status: 503 };
+    return Response.json({ ...common, surgeBoards: [], newGrowthBoards: [], yearlyTop30: [], business: [], opportunity: projects });
+  });
+  await ui.ready;
+  const timers = [];
+  ui.context.setTimeout = callback => timers.push(callback);
+  const publish = async version => {
+    await ui.context.window.emit('pulse:published', { detail: stamp(version) });
+    await nextTurn();
+  };
+  const expectVersion = version => {
+    assert.equal(ui.get('#trackedCount').textContent, String(version));
+    for (const selector of ['#repositoryTable', '#opportunityTable']) {
+      assert.ok(ui.get(selector).innerHTML.includes('test/release-' + version), selector);
+    }
+  };
+  return { ...ui, timers, versions, publish, expectVersion, delayBoards(wait) { delay = wait; } };
+}
+
+test('首次加载遇到旧榜单会重取整组，筛选跨版本时不提前切换目录或榜单', async () => {
+  const { context, get, requests, timers, versions, expectVersion } = await publicationHarness({ staleFirstBoard: true });
+  assert.equal(context.window.githubPulse.getMode(), 'server-lite');
+  expectVersion(1);
+  assert.equal(requests.filter(url => url.includes('precomputed.json')).length, 2);
+  versions(2);
+  await get('#categoryTabs').emit('click', { target: { closest: () => ({ dataset: { category: 'ai' } }) } });
+  await nextTurn();
+  expectVersion(1);
+  timers.shift()();
+  await nextTurn();
+  expectVersion(2);
+  assert.ok(requests.filter(url => url.includes('/api/boards')).at(-1).includes('category=ai'));
+});
+
+test('发布过程中的混合版本保留旧页面，短暂重试后一次替换首屏、目录和榜单', async () => {
+  const { versions, publish, expectVersion, timers } = await publicationHarness();
+  expectVersion(1);
+  versions(2, 2, 1);
+  await publish(2);
+  expectVersion(1);
+  assert.equal(timers.length, 1);
+  versions(2);
+  timers.shift()();
+  await nextTurn();
+  expectVersion(2);
+
+  versions(3, 2, 3);
+  await publish(3);
+  expectVersion(2);
+  versions(2, 3, 3);
+  timers.shift()();
+  await nextTurn();
+  expectVersion(2);
+  assert.equal(timers.length, 0, '持续错位等待下一次监控轮询，避免无限重试');
+  versions(3);
+  await publish(3);
+  expectVersion(3);
+  versions(4, 4, null);
+  await publish(4);
+  expectVersion(3);
+  versions(4);
+  timers.shift()();
+  await nextTurn();
+  expectVersion(4);
+});
+
+test('较新发布抢先完成时，旧的延迟响应和待执行重试均不能回写页面', async () => {
+  const { versions, publish, expectVersion, timers, delayBoards, requests } = await publicationHarness();
+  versions(2);
+  await publish(3);
+  expectVersion(1); // 三份同版但落后于通知。
+  let release;
+  delayBoards(new Promise(resolve => { release = resolve; }));
+  versions(3);
+  await publish(3);
+  versions(4);
+  await publish(4);
+  expectVersion(4);
+  const count = requests.length;
+  release();
+  timers.shift()();
+  await nextTurn();
+  expectVersion(4);
+  assert.equal(requests.length, count);
 });
 
 test('扩展菜单分别展示年度总星榜、商机研究和每日更新，更新明细按需加载且可重试', async () => {
@@ -845,7 +952,8 @@ test('每日更新快速切日时慢请求不能覆盖新日期，换天自动�
   await nextTurn();
   const list = get('#activityList');
   const choose = date => get('#activityTabs').emit('click', { target: { closest: () => ({ dataset: { date } }) } });
-  assert.ok(list.innerHTML.includes(today));
+  const renderedDates = () => Array.from(list.innerHTML.matchAll(/data-pushed-at="([^"]+)"/g), match => match[1].slice(0, 10));
+  assert.deepEqual(renderedDates(), Array(5).fill(today));
   await get('#activityExpand').emit('click');
   assert.equal(rowCount(list.innerHTML), 8);
   const slow = choose(yesterday);
@@ -854,7 +962,7 @@ test('每日更新快速切日时慢请求不能覆盖新日期，换天自动�
   release();
   await slow;
   assert.equal(rowCount(list.innerHTML), 5);
-  assert.ok(list.innerHTML.includes(earlier) && !list.innerHTML.includes(yesterday));
+  assert.deepEqual(renderedDates(), Array(5).fill(earlier));
   await choose(emptyDay);
   assert.equal(rowCount(list.innerHTML), 0);
   assert.ok(list.innerHTML.includes(emptyDay));

@@ -52,6 +52,7 @@ const S = {
   serverBoards: null,
   serverDirectory: null,
   serverSeq: 0,
+  serverPublishedAt: 0,
   // 静态分块精简模式：只加载目录索引 + 当前页所需块，其余按需/后台加载。
   staticLite: false,
   staticLiteIndex: null,
@@ -933,6 +934,7 @@ async function loadLiteData() {
     ]);
     if (!precomputed || !directory || precomputed.schemaVersion !== 1 || directory.schemaVersion !== 1) return false;
     if (!Array.isArray(directory.projects) || !precomputedIsFresh(precomputed) || !precomputedIsFresh(directory)) return false;
+    if (Date.parse(precomputed.generatedAt) !== Date.parse(directory.generatedAt)) return false;
     S.precomputed = precomputed;
     S.precomputedWindowEnd = precomputed.windowEnd || null;
     S.activityCache = emptyStarActivity();
@@ -1130,7 +1132,7 @@ async function loadStaticLite(precomputed, { keepPage = false } = {}) {
     if (!response.ok) return false;
     const index = await response.json();
     if (!usableStaticIndex(index)) return false;
-    if (!precomputedIsFresh({ generatedAt: index.generatedAt, windowEnd: index.windowEnd })) return false;
+    if (!precomputedIsFresh(index) || Date.parse(index.generatedAt) !== Date.parse(precomputed.generatedAt)) return false;
     S.staticLiteChunks = new Map(); S.staticLiteInflight = new Map(); S.staticLitePrefetch = null; S.staticLiteAll = index.total === 0;
     S.staticLiteIndex = index;
     // 先保证当前页可渲染（块比页面大时就是第 0 块；块更小时一页可能跨多块）；后台再补齐其余块。
@@ -1218,11 +1220,24 @@ function usableBoards(data) {
     && Array.isArray(data.newGrowthBoards) && Array.isArray(data.yearlyTop30)
     && Array.isArray(data.opportunity) && Array.isArray(data.business);
 }
-async function loadServerLite(precomputed) {
+// 首屏和目录是分别替换的文件，两个 API 也可能在替换前后各读一次目录。
+// 老版榜单接口没有时间戳，首次加载和同一版本内的筛选仍兼容这种响应。
+function matchesServerVersion(snapshot, directory, boards, requireBoardTime = false) {
+  const time = Date.parse(snapshot?.generatedAt);
+  return (!directory || Date.parse(directory.generatedAt) === time)
+    && (!boards || (!requireBoardTime && boards.generatedAt === undefined) || Date.parse(boards.generatedAt) === time);
+}
+async function loadServerLite(precomputed, canRetry = true) {
   if (typeof fetch !== 'function' || !precomputed || !precomputedIsFresh(precomputed)) return false;
   const [directory, boards] = await Promise.all([fetchApiJson(directoryUrl(1)), fetchApiJson(boardsUrl())]);
   if (!usableDirectoryPage(directory) || !usableBoards(boards)) return false;
   if (!precomputedIsFresh({ generatedAt: directory.generatedAt, windowEnd: directory.windowEnd })) return false;
+  if (!matchesServerVersion(precomputed, directory, boards)) {
+    if (!canRetry) return false;
+    const next = await fetchApiJson('./src/data/precomputed.json');
+    return next?.schemaVersion === 1 && !!next.metrics && Date.parse(next.generatedAt) >= Date.parse(precomputed.generatedAt)
+      && loadServerLite(next, false);
+  }
   S.precomputed = precomputed;
   S.precomputedWindowEnd = precomputed.windowEnd || null;
   S.activityCache = emptyStarActivity();
@@ -1284,38 +1299,44 @@ function renderServerLite() {
   $('#provenanceSummary').textContent = '数据范围与统计口径';
 }
 // 筛选变化（搜索/领域）只重新取当前页目录与榜单，不重新下载整份数据。
-async function loadServerView({ boards = false, publication = false } = {}) {
+async function loadServerView({ boards = false, page = S.browsePage, retry = false } = {}) {
   if (!S.serverLite) return false;
   const seq = ++S.serverSeq;
-  const [directory, nextBoards, snapshot] = await Promise.all([
-    fetchApiJson(directoryUrl(S.browsePage)),
-    boards ? fetchApiJson(boardsUrl()) : null,
+  const query = filterQuery();
+  const current = Date.parse(S.precomputed.generatedAt);
+  const publication = retry || S.serverPublishedAt > current;
+  const [directoryResponse, boardsResponse, snapshot] = await Promise.all([
+    fetchApiJson(directoryUrl(page)),
+    boards || publication ? fetchApiJson(boardsUrl()) : null,
     publication ? fetchApiJson('./src/data/precomputed.json') : null,
   ]);
-  if (seq !== S.serverSeq || !S.serverLite) return false;
-  const directoryOk = usableDirectoryPage(directory);
-  const boardsOk = boards && usableBoards(nextBoards);
-  if (directoryOk && boardsOk && snapshot?.schemaVersion === 1 && snapshot.metrics && precomputedIsFresh(snapshot)
-      && Date.parse(snapshot.generatedAt) > Date.parse(S.precomputed?.generatedAt)) {
+  const active = () => seq === S.serverSeq && S.serverLite && query === filterQuery();
+  if (!active()) return false;
+  const directory = usableDirectoryPage(directoryResponse) ? directoryResponse : null;
+  const nextBoards = usableBoards(boardsResponse) ? boardsResponse : null;
+  const complete = directory && nextBoards && snapshot?.schemaVersion === 1 && snapshot.metrics
+    && precomputedIsFresh(snapshot) && Date.parse(snapshot.generatedAt) >= Math.max(current, S.serverPublishedAt);
+  if ((publication && !complete) || !matchesServerVersion(publication ? snapshot : S.precomputed, directory, nextBoards, publication)) {
+    // 一次短重试后交给下一次监控轮询。只有整组数据一致时才推进已展示的版本。
+    if (!retry) setTimeout(() => {
+      if (active()) void loadServerView({ page, retry: true });
+    }, 1000);
+    return false;
+  }
+  if (publication) {
     S.precomputed = snapshot;
     S.precomputedWindowEnd = snapshot.windowEnd || null;
   }
-  if (!directoryOk && !boardsOk) { $('#pageStatus').textContent = '服务端接口暂不可用，保留当前页。'; return false; }
-  if (directoryOk) { S.serverDirectory = directory; S.browsePage = directory.page; }
-  if (boardsOk) S.serverBoards = nextBoards;
-  renderServerLite();
+  if (!directory && !nextBoards) { $('#pageStatus').textContent = '服务端接口暂不可用，保留当前页。'; return false; }
+  if (directory) { S.serverDirectory = directory; S.browsePage = directory.page; }
+  if (nextBoards) S.serverBoards = nextBoards;
+  if (boards || publication) renderServerLite();
+  else renderServerDirectory();
   return true;
 }
 async function changeServerPage(direction) {
   const target = S.browsePage + direction;
-  if (target < 1) return;
-  const seq = ++S.serverSeq;
-  const directory = await fetchApiJson(directoryUrl(target));
-  if (seq !== S.serverSeq || !S.serverLite) return;
-  if (!usableDirectoryPage(directory)) { $('#pageStatus').textContent = '服务端接口暂不可用，保留当前页。'; return; }
-  S.serverDirectory = directory;
-  S.browsePage = directory.page;
-  renderServerDirectory();
+  if (target < 1 || !await loadServerView({ page: target })) return;
   $('#directory').scrollIntoView?.({ block: 'start' });
   $('#directory').focus({ preventScroll: true });
 }
@@ -1343,8 +1364,10 @@ function renderView() {
 window.githubPulse = { getSnapshot: () => S.snapshot, getMode: () => S.serverLite ? 'server-lite' : S.staticLite ? 'static-lite' : S.liteMode ? 'lite' : 'full', refresh, setToken };
 // 进度轮询只更新监控区。新榜单发布时沿用当前筛选、页码和展开状态取回新版本。
 window.addEventListener?.('pulse:published', event => {
-  if (S.serverLite && !S.busy && Date.parse(event.detail) > Date.parse(S.precomputed?.generatedAt)) {
-    loadServerView({ boards: true, publication: true });
+  const publishedAt = Date.parse(event.detail);
+  if (S.serverLite && !S.busy && publishedAt > Date.parse(S.precomputed?.generatedAt) && publishedAt >= S.serverPublishedAt) {
+    S.serverPublishedAt = publishedAt;
+    loadServerView({ boards: true });
   }
 });
 try {
