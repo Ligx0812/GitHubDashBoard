@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -72,6 +72,67 @@ test('旧任务定义不能发起采集，新版标识可正常进入采集器',
   assert.equal(existsSync(join(root, 'invoked')), true);
   assert.deepEqual(JSON.parse(readFileSync(join(root, 'precompute-args'), 'utf8')), ['--source', 'json']);
   assert.equal(readFileSync(join(root, 'registration-refreshed'), 'utf8').trim(), 'yes');
+});
+
+test('巡检保留当前目录版本，源数据变更、失败、缺块、版本不一致或过期时自动补发', { skip: process.platform !== 'win32' }, t => {
+  const { root, run } = taskFixture(t);
+  const data = join(root, 'src/data');
+  const trace = join(root, 'trace');
+  const logs = join(root, '.scratch/scheduled-sync');
+  const write = (name, value) => writeFileSync(join(data, name), JSON.stringify(value));
+  mkdirSync(join(data, 'directory'), { recursive: true });
+  const old = new Date(Date.now() - 8 * 3600000);
+  for (const file of ['github-snapshot.json', 'star-history.json', 'star-activity.json']) {
+    write(file, {});
+    utimesSync(join(data, file), old, old);
+  }
+  const publish = (age = 60000) => {
+    const version = { schemaVersion: 1, generatedAt: new Date(Date.now() - age).toISOString(), windowEnd: null };
+    write('precomputed.json', version);
+    write('directory.json', version);
+    write('directory/index.json', { ...version, total: 1, chunks: [{ path: 'chunk-000.json', count: 1 }] });
+    write('directory/chunk-000.json', [{}]);
+  };
+  publish();
+  writeFileSync(join(root, 'scripts/sync-scheduled.mjs'), `
+    import { writeFileSync } from 'node:fs';
+    const { change, message } = JSON.parse(process.env.TASK_FIXTURE);
+    if (change) writeFileSync('src/data/star-activity.json', '{"updated":true}');
+    console.log(message ?? JSON.stringify(change ? { stage: 'complete', status: 'partial', requests: 1 } : { stage: 'coverage-watch' }));
+  `);
+  writeFileSync(join(root, 'scripts/precompute.mjs'), `
+    import { appendFileSync } from 'node:fs';
+    appendFileSync('trace', 'publish ');
+    if (JSON.parse(process.env.TASK_FIXTURE).fail) process.exitCode = 3;
+  `);
+  writeFileSync(join(root, 'scripts/status.mjs'), "import { appendFileSync } from 'node:fs'; appendFileSync('trace', 'status');");
+  const check = (shouldPublish, fixture = {}) => {
+    writeFileSync(trace, '');
+    const result = run(['-ScheduleRevision', 'v2', '-RecoveryWatch'], fixture);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(readFileSync(trace, 'utf8'), shouldPublish ? 'publish status' : 'status', JSON.stringify(fixture));
+    assert.ok(existsSync(join(root, 'registration-refreshed')));
+  };
+  check(false);
+  check(false, { message: JSON.stringify({ stage: 'complete', status: 'skipped', skipped: 'minimum-interval', requests: 0 }) });
+  write('.sync.lock', { pid: process.pid });
+  rmSync(join(data, 'directory/chunk-000.json'));
+  check(false, { message: '已有采集器运行，本次自动同步跳过。' });
+  rmSync(join(data, '.sync.lock'));
+  check(true);
+  publish();
+  write('directory.json', { schemaVersion: 1, generatedAt: old.toISOString() });
+  check(true);
+  publish(7 * 3600000);
+  check(true);
+  publish();
+  check(true, { change: true, fail: true });
+  assert.match(readFileSync(join(logs, 'precompute-error.log'), 'utf8'), /exited with code 3/);
+  // 即使失败前已覆盖主文件、源文件也没有再变，下一次空轮仍会补发。
+  utimesSync(join(data, 'star-activity.json'), old, old);
+  check(true);
+  publish(500);
+  check(false);
 });
 
 test('有效采集和末轮覆盖未齐的补采在预计算前补齐分类，补齐失败独立记录并保留采集退出码', { skip: process.platform !== 'win32' }, t => {

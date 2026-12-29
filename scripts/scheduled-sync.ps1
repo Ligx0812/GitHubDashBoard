@@ -89,6 +89,39 @@ function Update-TaskRegistration {
         Add-Content -LiteralPath (Join-Path $Directory 'task-registration-error.log') -Value $message -Encoding UTF8
     }
 }
+function Test-WatchPublicationNeeded {
+    # 守护可能与固定轮次同时启动，其他采集器还在写检查点时由持锁的那一轮负责发布。
+    $data = Join-Path $projectRoot 'src/data'
+    if (Test-Path -LiteralPath (Join-Path $data '.sync.lock')) { return $false }
+    try {
+        # generatedAt 是装配开始时间。只检查小索引、主文件头和时间戳，不加载整份目录和采集数据。
+        $index = Get-Content -LiteralPath (Join-Path $data 'directory/index.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($index.schemaVersion -ne 1 -or -not $index.generatedAt -or $index.chunks -isnot [array]) { return $true }
+        $published = ([datetimeoffset]$index.generatedAt).UtcDateTime
+        if ((Get-BeijingTime).UtcDateTime -gt $published.AddHours(6)) { return $true }
+        foreach ($name in @('github-snapshot.json', 'star-history.json', 'star-activity.json')) {
+            $source = Get-Item -LiteralPath (Join-Path $data $name)
+            if ($source.LastWriteTimeUtc -ge $published.AddMilliseconds(1)) { return $true }
+        }
+        # 上次可能在替换部分文件后失败，不能只看本轮请求数或单个文件的修改时间。
+        $failure = Get-Item -LiteralPath (Join-Path $logDirectory 'precompute-error.log') -ErrorAction SilentlyContinue
+        if ($failure -and $failure.LastWriteTimeUtc -gt $published) { return $true }
+        foreach ($name in @('precomputed.json', 'directory.json')) {
+            $header = (Get-Content -LiteralPath (Join-Path $data $name) -TotalCount 4 -Encoding UTF8) -join ' '
+            if ($header -notmatch '"schemaVersion"\s*:\s*1\s*[,}]' -or $header -notmatch '"generatedAt"\s*:\s*"([^"]+)"' -or
+                ([datetimeoffset]$Matches[1]).UtcDateTime -ne $published) { return $true }
+        }
+        foreach ($chunk in $index.chunks) {
+            if ($chunk.path -notmatch '^chunk-\d+\.json$') { return $true }
+            $file = Get-Item -LiteralPath (Join-Path $data "directory/$($chunk.path)")
+            if (-not $file.Length -or $file.LastWriteTimeUtc -lt $published.AddMilliseconds(-1)) { return $true }
+        }
+        return $false
+    } catch {
+        # 文件缺失或版本无法确认，交给原有预计算流程修复并记录失败。
+        return $true
+    }
+}
 function Invoke-ReadmeCategoryBackfill {
     param([int]$CollectorExitCode)
     if ($CollectorExitCode -notin @(0, 2)) { return }
@@ -129,7 +162,7 @@ try {
     Invoke-ReadmeCategoryBackfill -CollectorExitCode $exitCode
     # 采集结束后重建首屏预计算；失败只记日志，不影响采集结果。
     $precomputeScript = Join-Path $PSScriptRoot 'precompute.mjs'
-    if (Test-Path -LiteralPath $precomputeScript) {
+    if ((Test-Path -LiteralPath $precomputeScript) -and (-not $RecoveryWatch -or (Test-WatchPublicationNeeded))) {
         try {
             # 常规采集和历史补齐都会发布 JSON。只读取本轮产物，避免旧的 SQLite 工作副本覆盖榜单。
             & $nodePath $precomputeScript --source json | Out-Null
