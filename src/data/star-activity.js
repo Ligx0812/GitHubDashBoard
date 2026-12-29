@@ -24,8 +24,23 @@ export function limitStopsBatch({ status, quotaRemaining = null, retryAfterSecon
 
 // 次级限流（abuse 检测）不保证带 Retry-After，只在响应体里说明；这种 403 同样属于整批受限，
 // 不能当成单个仓库被拒，否则会在冷却期内连发请求且存不下全局退避。
+const SECONDARY_LIMIT = /secondary rate limit|abuse detection/i;
 export async function isSecondaryRateLimit(response) {
-  try { return /secondary rate limit|abuse detection/i.test(await response.text()); } catch { return false; }
+  try { return SECONDARY_LIMIT.test(await response.text()); } catch { return false; }
+}
+
+// 历史和仓库接口共用同一套 403 判据。只读取一次正文，返回有限分类，避免保存原始响应。
+export async function classifyForbiddenResponse(response) {
+  const quotaRemaining = quotaFromHeader(response.headers.get('x-ratelimit-remaining'));
+  const retryAfterSeconds = Number(response.headers.get('retry-after'));
+  if (limitStopsBatch({ status: 403, quotaRemaining, retryAfterSeconds })) return { kind: 'rate-limit' };
+  let text = '';
+  try { text = await response.text(); } catch { return { kind: 'forbidden' }; }
+  if (SECONDARY_LIMIT.test(text) || /API rate limit exceeded/i.test(text)) return { kind: 'rate-limit' };
+  let body;
+  try { body = JSON.parse(text); } catch { return { kind: 'forbidden' }; }
+  if (typeof body?.message !== 'string' || !/^Repository access blocked\.?$/i.test(body.message.trim())) return { kind: 'forbidden' };
+  return body.block?.reason === 'tos' ? { kind: 'blocked', reason: 'tos' } : { kind: 'blocked' };
 }
 
 // 只有响应自带的额度头能证明额度充足；缺头时不沿用上一条响应或旧缓存里的值。
@@ -297,9 +312,12 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
       }
       if (!response.ok) {
         const status = response.status;
-        historyAttempts[project.fullName].error = `HTTP ${status}`;
-        historyAttempts[project.fullName].errorKind = status === 404 || status === 451 ? 'unavailable'
-          : [401, 403, 429].includes(status) ? 'rate-limit' : 'http-error';
+        const denial = status === 403 ? await classifyForbiddenResponse(response) : null;
+        const attempt = historyAttempts[project.fullName];
+        attempt.error = `HTTP ${status}`;
+        attempt.errorKind = denial?.kind ?? (status === 404 || status === 451 ? 'unavailable'
+          : limitStopsBatch({ status }) ? 'rate-limit' : 'http-error');
+        if (denial?.reason) attempt.blockReason = denial.reason;
         if (status === 404) {
           // Permanent state, not a transient failure: cool the name down for
           // seven days and keep serving the rest of the queue.
@@ -307,28 +325,24 @@ export async function refreshStarActivity(projects, cache = emptyStarActivity(),
           message ||= `${project.fullName} 的历史接口返回 404，已暂停七天；其余工程继续`;
           continue;
         }
-        const seconds = Number(response.headers.get('retry-after'));
-        const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
-        // 只有影响整批的限额才中止本轮：额度耗尽、次级限额（带 Retry-After）或凭据失效。
-        const stopsBatch = limitStopsBatch({ status, quotaRemaining: quotaFromHeader(rateRemaining), retryAfterSeconds: seconds,
-          secondary: status === 403 && await isSecondaryRateLimit(response) });
-        if (stopsBatch) {
+        if (attempt.errorKind === 'rate-limit') {
+          const seconds = Number(response.headers.get('retry-after'));
           failures++;
-          historyAttempts[project.fullName].retryAfter = new Date(now() + HISTORY_RETRY_MS).toISOString();
+          attempt.retryAfter = new Date(now() + HISTORY_RETRY_MS).toISOString();
           message = `GitHub 历史接口 HTTP ${status}${[403, 429].includes(status) ? '：访问或请求额度受限，可配置 Token 后刷新' : ''}；保留最近成功缓存`;
-          const waitUntil = seconds > 0 ? now() + seconds * 1000 : reset > now() ? reset : now() + 3600000;
+          const waitUntil = seconds > 0 ? now() + seconds * 1000 : rateReset > now() ? rateReset : now() + 3600000;
           retryAfter = new Date(Math.max(Date.parse(retryAfter) || 0, waitUntil)).toISOString();
           break;
         }
-        // 仓库级永久拒绝（403 拦截、451 法务下架）：冷却七天、不计入失败，也不拖停整批。
-        // 把这类按"本轮失败"计数，几个被封仓库就能反复打死整轮。
+        // 历史接口拒绝仅冷却该仓库，保留已采集的历史。公开状态由仓库接口单独核实。
         if (status === 403 || status === 451) {
-          historyAttempts[project.fullName].retryAfter = new Date(start + 7 * DAY).toISOString();
-          message ||= `${project.fullName} 的历史接口返回 HTTP ${status}，该仓库暂停七天；其余工程继续`;
+          attempt.retryAfter = new Date(start + 7 * DAY).toISOString();
+          const detail = attempt.errorKind === 'blocked' ? '（GitHub 已封锁仓库访问）' : '';
+          message ||= `${project.fullName} 的历史接口返回 HTTP ${status}${detail}，该仓库暂停七天；其余工程继续`;
           continue;
         }
         failures++;
-        historyAttempts[project.fullName].retryAfter = new Date(now() + HISTORY_RETRY_MS).toISOString();
+        attempt.retryAfter = new Date(now() + HISTORY_RETRY_MS).toISOString();
         message = `${project.fullName} 的历史接口 HTTP ${status}（其余工程继续）；保留最近成功缓存`;
         if (failures >= 3) break;
         continue;

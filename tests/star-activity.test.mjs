@@ -151,9 +151,65 @@ test('403 with proven quota cools only that repository instead of aborting the b
   assert.equal(result.status.retryAfter, null);   // 不写全局退避，后续阶段不会被误判 blocked
   assert.equal(result.status.updated, 2);
   assert.equal(result.status.failures, 0);        // 仓库级拒绝不是本轮失败信号
-  assert.equal(result.status.historyAttempts['a/one'].errorKind, 'rate-limit');
+  assert.equal(result.status.historyAttempts['a/one'].errorKind, 'forbidden');
   assert.ok(Date.parse(result.status.historyAttempts['a/one'].retryAfter) > NOW + 6 * DAY); // 冷却七天
   assert.ok(result.repositories['a/two'] && result.repositories['a/three']);
+});
+
+test('历史接口明确封锁时只记录仓库级原因，保留旧历史并继续其他工程', async () => {
+  const blocked = project('a/blocked', { githubId: 42 });
+  const previous = record(20, { githubId: 42, fetchedAt: new Date(NOW - DAY).toISOString() });
+  const body = { message: 'Repository access blocked', block: { reason: 'tos', html_url: 'private-detail' } };
+  const result = await refreshStarActivity([blocked, project('b/live')], { repositories: { 'a/blocked': previous } }, {
+    now: () => NOW, fetchImpl: async url => url.includes('a/blocked')
+      ? Response.json(body, { status: 403, headers: { 'x-ratelimit-remaining': '4800' } }) : ok(weeks()),
+  });
+  assert.equal(result.status.requests, 2);
+  assert.equal(result.status.updated, 1);
+  assert.equal(result.status.failures, 0);
+  assert.equal(result.status.retryAfter, null);
+  assert.deepEqual(result.status.historyAttempts['a/blocked'], {
+    githubId: 42, at: new Date(NOW).toISOString(), retryAfter: new Date(NOW + 7 * DAY).toISOString(),
+    error: 'HTTP 403', errorKind: 'blocked', blockReason: 'tos',
+  });
+  assert.equal(result.repositories['a/blocked'], previous);
+  assert.equal(blocked.availability, 'available');
+  assert.ok(result.repositories['b/live']);
+  assert.doesNotMatch(JSON.stringify(result.status), /private-detail/);
+});
+
+test('仅依据明确的 GitHub 仓库封锁消息分类，未知原因和响应正文不入缓存', async () => {
+  for (const [body, kind] of [
+    [JSON.stringify({ message: 'Repository access blocked', block: { reason: 'private-detail' } }), 'blocked'],
+    [JSON.stringify({ message: 'Resource not accessible by integration', block: { reason: 'tos' } }), 'forbidden'],
+    ['<html>Repository access blocked</html>', 'forbidden'],
+  ]) {
+    const result = await refreshStarActivity([project()], undefined, { now: () => NOW, fetchImpl: async () =>
+      new Response(body, { status: 403, headers: { 'x-ratelimit-remaining': '4800' } }) });
+    assert.equal(result.status.historyAttempts['a/repo'].errorKind, kind);
+    assert.equal(result.status.historyAttempts['a/repo'].blockReason, undefined);
+    assert.doesNotMatch(JSON.stringify(result.status), /private-detail/);
+  }
+});
+
+test('403 缺少额度、额度不足、要求等待或命中限速时保留全局退避', async () => {
+  const blocked = { message: 'Repository access blocked', block: { reason: 'tos' } };
+  for (const [body, headers] of [
+    [blocked, {}],
+    [blocked, { 'x-ratelimit-remaining': '0' }],
+    [blocked, { 'x-ratelimit-remaining': '4800', 'retry-after': '60' }],
+    [{ message: 'API rate limit exceeded for this account' }, { 'x-ratelimit-remaining': '4800' }],
+    [{ message: 'You have triggered an abuse detection mechanism.' }, { 'x-ratelimit-remaining': '4800' }],
+  ]) {
+    const result = await refreshStarActivity([project('a/one'), project('a/two')], undefined, { now: () => NOW,
+      fetchImpl: async () => Response.json(body, { status: 403, headers }) });
+    assert.equal(result.status.requests, 1);
+    assert.ok(Date.parse(result.status.retryAfter) > NOW);
+    const attempt = result.status.historyAttempts['a/one'];
+    assert.equal(attempt.errorKind, 'rate-limit');
+    assert.equal(attempt.blockReason, undefined);
+    assert.ok(Date.parse(attempt.retryAfter) < NOW + DAY);
+  }
 });
 
 test('451 法务下架按永久不可用处理，冷却七天且不拖停整批', async () => {

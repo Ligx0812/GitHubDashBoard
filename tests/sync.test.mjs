@@ -277,10 +277,89 @@ test('expired execution budget stops before issuing a request and does not advan
 test('404 excludes repositories and prevents repeated requests to the unavailable item', async () => {
   const result = await syncData(options(registry([project('owner/gone', OLD)]), { fetchImpl: async () => response({}, 404) }));
   assert.equal(result.snapshot.projects[0].availability, 'unavailable');
+  assert.equal(result.snapshot.projects[0].accessIssue, 'not-found');
   assert.equal(result.snapshot.projects[0].fetchedAt, OLD);
   assert.equal(result.snapshot.coverage.unavailable, 1);
   assert.equal(buildUpdateQueue(result.snapshot.projects, NOW).length, 0);
   assert.equal(result.exitCode, 1);
+});
+
+test('明确的访问屏蔽隐藏仓库七天，保留成功采样，只记录受信的屏蔽原因', async () => {
+  const name = 'owner/blocked';
+  for (const reason of ['tos', 'untrusted detail']) {
+    const result = await syncData(options(registry([{ ...project(name, OLD), githubId: 101 }]), {
+      history: { [name]: { '2026-09-24': 100 } },
+      fetchImpl: async () => response({ message: 'Repository access blocked', block: { reason } }, 403,
+        { 'x-ratelimit-remaining': '4995' }),
+    }));
+    const [item] = result.snapshot.projects;
+    assert.equal(item.availability, 'unavailable');
+    assert.equal(item.accessIssue, 'blocked');
+    assert.equal(item.accessReason, reason === 'tos' ? reason : undefined);
+    assert.match(item.lastError, /403.*Repository access blocked/);
+    assert.equal(item.fetchedAt, OLD);
+    assert.equal(result.history[name]['2026-09-24'], 100);
+    assert.equal(Date.parse(item.nextRetryAt), Date.parse(NOW) + 7 * 86400000);
+    assert.equal(result.snapshot.sync.unavailable, 1);
+    assert.equal(result.snapshot.sync.failures, 0);
+    assert.equal(result.snapshot.sync.retryAfter, null);
+    assert.ok(!JSON.stringify(result).includes('untrusted detail'));
+  }
+});
+
+test('到期后按 ID 复核，改名恢复时两类历史随迁并解除旧冷却', async () => {
+  const old = 'owner/blocked', current = 'new-owner/recovered';
+  const later = '2026-09-29T00:00:00Z';
+  const previous = { ...project(old, OLD), githubId: 101, availability: 'unavailable',
+    accessIssue: 'blocked', accessReason: 'tos', lastAttemptAt: OLD, nextRetryAt: NOW };
+  const calls = [];
+  const result = await syncData(options(registry([previous]), {
+    history: { [old]: { '2026-09-24': 100 } },
+    activity: { repositories: { [old]: { githubId: 101, source: 'github-star-history', fetchedAt: OLD, weeks: [] } },
+      status: { historyUnavailable: { [old]: later }, historyAttempts: { [old]: { at: OLD, retryAfter: later } } } },
+    fetchImpl: async url => { calls.push(new URL(url).pathname); return response({ ...repository(current), id: 101 }); },
+  }));
+  assert.deepEqual(calls, ['/repositories/101']);
+  const [restored] = result.snapshot.projects;
+  assert.equal(restored.fullName, current);
+  assert.equal(restored.availability, 'available');
+  assert.equal(restored.accessIssue, undefined);
+  assert.equal(restored.accessReason, undefined);
+  assert.equal(restored.nextRetryAt, null);
+  assert.deepEqual(result.history[current], { '2026-09-24': 100, '2026-09-28': 120 });
+  assert.equal(result.starActivity.repositories[current].fetchedAt, OLD);
+  assert.deepEqual(result.starActivity.status.historyUnavailable, {});
+  assert.deepEqual(result.starActivity.status.historyAttempts, {});
+});
+
+test('仓库 404 后按原 ID 复核，身份不符或无公开性证明不能恢复', async () => {
+  const name = 'owner/gone';
+  const previous = { ...project(name, OLD), githubId: 101, availability: 'unavailable', accessIssue: 'not-found', nextRetryAt: NOW };
+  for (const overrides of [{ id: 102 }, { id: 101, private: undefined, visibility: undefined }]) {
+    const calls = [];
+    const result = await syncData(options(registry([previous]), {
+      fetchImpl: async url => { calls.push(new URL(url).pathname); return response({ ...repository(name), ...overrides }); },
+    }));
+    assert.deepEqual(calls, ['/repositories/101']);
+    assert.equal(result.snapshot.projects[0].availability, 'unavailable');
+    assert.equal(result.snapshot.projects[0].githubId, 101);
+    assert.equal(result.snapshot.sync.refreshed, 0);
+  }
+});
+
+test('搜索旧索引不能恢复屏蔽的 ID，同名新 ID 仍能独立收录', async () => {
+  const name = 'owner/blocked';
+  const previous = { ...project(name, OLD), githubId: 101, availability: 'unavailable', accessIssue: 'blocked' };
+  for (const id of [101, 102]) {
+    const result = await syncData(options(registry([previous]), {
+      discover: true, limit: 0, budget: 1, history: { [name]: { '2026-09-24': 100 } },
+      fetchImpl: async () => response({ total_count: 1, items: [{ ...repository(name), id }] }),
+    }));
+    const [item] = result.snapshot.projects;
+    assert.equal(item.githubId, id);
+    assert.equal(item.availability, id === 101 ? 'unavailable' : 'available');
+    assert.equal(result.history[name]['2026-09-24'], id === 101 ? 100 : undefined);
+  }
 });
 
 test('authoritative rate-limit headers stop requests, and the next reset resumes pending repositories', async () => {
@@ -358,6 +437,8 @@ test('元数据阶段识别无 Retry-After 的次级限流并停机，不当成�
   assert.deepEqual(calls, ['/repos/owner/a']);   // 首个次级限流即停机，不连发
   assert.equal(result.snapshot.sync.refreshed, 0);
   assert.ok(Date.parse(result.snapshot.sync.retryAfter) > Date.parse(NOW));
+  assert.equal(result.snapshot.projects[0].nextRetryAt, undefined);
+  assert.equal(result.snapshot.projects[0].availability, 'available');
 });
 
 test('harvest splits star bands over the page cap and fully paginates each slice', async () => {
@@ -491,11 +572,16 @@ test('discovery pages all bounded periods, deduplicates repositories, and disclo
 test('private metadata is erased instead of being published with a public cache', async () => {
   const result = await syncData(options(registry([{ ...project('owner/repo', OLD), description: 'old', topics: ['old'] }]), {
     history: { 'owner/repo': { '2026-09-24': 100 } },
+    activity: { repositories: { 'owner/repo': { source: 'github-star-history', fetchedAt: OLD, weeks: [] } },
+      status: { historyAttempts: { 'owner/repo': { at: OLD } }, historyUnavailable: { 'owner/repo': NOW } } },
     fetchImpl: async () => response({ ...repository('owner/repo'), private: true, description: 'SECRET' }) }));
   assert.equal(result.snapshot.projects[0].availability, 'unavailable');
   assert.equal(result.snapshot.projects[0].description, '');
   assert.equal(result.snapshot.projects[0].stars, null);
   assert.equal(result.history['owner/repo'], undefined);
+  assert.deepEqual(result.starActivity.repositories, {});
+  assert.deepEqual(result.starActivity.status.historyAttempts, {});
+  assert.deepEqual(result.starActivity.status.historyUnavailable, {});
   assert.ok(!JSON.stringify(result).includes('SECRET'));
 });
 

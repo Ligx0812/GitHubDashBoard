@@ -3,7 +3,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assembleSnapshot, growthWindowEnd } from '../src/data/github-data.js';
 import { emptyStarActivity, refreshStarActivity } from '../src/data/star-activity.js';
-import { acquireSyncLock, releaseSyncLock, atomicWriteJson, openPrimaryStore, resolveToken, writeDataManifest } from './sync-github-data.mjs';
+import { acquireSyncLock, releaseSyncLock, atomicWriteJson, openPrimaryStore, resolveToken, writeDataManifest,
+  needsAccessRecheck, needsRepositoryCheck } from './sync-github-data.mjs';
 import { isExcludedRepository } from '../src/data/repository-exclusions.js';
 import { metadataCoverage } from '../src/data/collection-coverage.js';
 export { historyTiers } from '../src/data/collection-coverage.js';
@@ -55,6 +56,8 @@ export function inspectHistoryState(saved, activity, now = Date.now()) {
   const ordinary = coverage.allMetadataPending.filter(p => !coverage.prioritySet.has(p));
   const deferredMetadata = [];
   const candidates = ordinary.concat(coverage.registered.filter(p => p.availability === 'unverified' && !p.fetchedAt));
+  // 仅复查已经记录明确访问问题和稳定 ID 的仓库。等待复查的仓库不计入可用工程分母。
+  const rechecks = coverage.registered.filter(p => needsAccessRecheck(p) && p.githubId && Date.parse(p.nextRetryAt) <= now);
   const extraMetadataPendingRepositories = candidates.filter(p => {
     const retry = Math.max(Date.parse(p.nextRetryAt) || 0, Date.parse(starCooldown(coverage.activity, p.fullName)) || 0);
     if (retry <= now) return true;
@@ -62,6 +65,7 @@ export function inspectHistoryState(saved, activity, now = Date.now()) {
     return false;
   }).sort((a, b) => (Date.parse(a.fetchedAt) || 0) - (Date.parse(b.fetchedAt) || 0) || a.fullName.localeCompare(b.fullName))
     .map(p => p.fullName);
+  extraMetadataPendingRepositories.push(...rechecks.map(p => p.fullName));
   state.metadata.retryablePending = state.metadata.totalPending - deferredMetadata.length
     - coverage.metadataPending.filter(p => Date.parse(p.nextRetryAt) > now).length;
   const rates = [activity.status?.rateLimit, saved.rateLimits?.core]
@@ -79,7 +83,7 @@ export function inspectHistoryState(saved, activity, now = Date.now()) {
       retryAt: starCooldown(coverage.activity, p.fullName),
       reason: coverage.activity.status?.historyAttempts?.[p.fullName]?.errorKind || 'missing-window',
       error: coverage.activity.status?.historyAttempts?.[p.fullName]?.error || null,
-      verifyMetadata: Date.parse(coverage.activity.status?.historyUnavailable?.[p.fullName]) > now,
+      verifyMetadata: needsRepositoryCheck(p, coverage.activity, now),
     })) };
 }
 

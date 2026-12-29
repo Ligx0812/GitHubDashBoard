@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { emptyStarActivity, refreshStarActivity, summarizeStarActivity, limitStopsBatch, quotaFromHeader, quotaPauseUntil, isSecondaryRateLimit } from '../src/data/star-activity.js';
+import { emptyStarActivity, refreshStarActivity, summarizeStarActivity, classifyForbiddenResponse, quotaFromHeader, quotaPauseUntil } from '../src/data/star-activity.js';
 import { discoverySearchPlan, classifyRepositoryDetails, translateWithProvider, withinScope, scopeCutoffMs } from '../src/data/github-data.js';
 import { attachPushHistory, reconcileRepositoryState } from '../src/data/repository-state.js';
 import { isExcludedRepository } from '../src/data/repository-exclusions.js';
@@ -19,6 +19,12 @@ const integer = (value) => Number.isSafeInteger(value) && value >= 0 ? value : n
 const iso = (value) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 const day = (value) => new Date(value).toISOString().slice(0, 10);
 const isNonPublic = (data) => data.private === true || (data.visibility && data.visibility !== 'public');
+export const needsAccessRecheck = repo => repo.availability === 'unavailable' && ['blocked', 'not-found'].includes(repo.accessIssue);
+
+function clearAccessIssue(repo) {
+  delete repo.accessIssue;
+  delete repo.accessReason;
+}
 
 export function recordDailySample(history, fullName, stars, sampledAt) {
   if (!VALID_NAME.test(fullName) || integer(stars) === null) throw new Error('Invalid star sample');
@@ -79,6 +85,7 @@ export function toSnapshotProject(data, fetchedAt, previous = {}) {
     fetchedAt, sampleDate: day(fetchedAt), availability: 'available', lastAttemptAt: fetchedAt,
     nextRetryAt: null, lastError: null, source: 'github-rest', metadataSource: 'github-rest',
   };
+  clearAccessIssue(project);
   // 本轮 REST 响应只提供 pushedAt，不能用新 fetchedAt 再次核验从旧对象展开的历史。
   return attachPushHistory(project, [previous, { fetchedAt, pushedAt: project.pushedAt }], Date.parse(fetchedAt));
 }
@@ -141,15 +148,23 @@ export async function translateDescriptions(repos, { fetchImpl = fetch, now = ()
  */
 const LOW_STAR_STARS = 1000;
 const LOW_STAR_INTERVAL_HOURS = 36;
+
+// 星史拒绝只触发一次仓库核验。仓库仍然公开时，后续轮次沿用最近的核验结果。
+export function needsRepositoryCheck(project, activity, now) {
+  if (project.availability !== 'available' || Date.parse(project.nextRetryAt) > now) return false;
+  const status = activity?.status;
+  const attempt = status?.historyAttempts?.[project.fullName];
+  const unavailable = Date.parse(status?.historyUnavailable?.[project.fullName]);
+  if (!(unavailable > now) && !(attempt?.errorKind === 'blocked' && Date.parse(attempt.retryAfter) > now)) return false;
+  // 旧版历史缓存只有 404 的七天冷却截止时间。
+  const failedAt = Date.parse(attempt?.at) || unavailable - 7 * DAY_MS;
+  return failedAt > (Date.parse(project.fetchedAt) || 0);
+}
+
 export function buildUpdateQueue(projects, now, { activity = null, priorityMetadataNames = [] } = {}) {
   const nowMs = Date.parse(now);
   const priority = new Set(priorityMetadataNames);
-  // 历史404只触发一次元数据复核；只有仓库接口确认不可用才排除样本。
-  const needsAvailabilityCheck = repo => {
-    const until = Date.parse(activity?.status?.historyUnavailable?.[repo.fullName]);
-    return Number(repo.availability === 'available' && until > nowMs
-      && (Date.parse(repo.fetchedAt) || 0) <= until - 7 * DAY_MS);
-  };
+  const needsAvailabilityCheck = repo => Number(needsRepositoryCheck(repo, activity, nowMs));
   const staleness = (repo) => (nowMs - (Date.parse(repo.fetchedAt) || 0)) / 3_600_000;
   const boost = (repo) => {
     let hours = 0;
@@ -258,7 +273,7 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
     return !(rate && rate.remaining <= (resource === 'core' ? coreReserve : reserve) && Date.parse(rate.resetAt) > Date.parse(now()));
   };
   async function request(path, resource) {
-    if (!canRequest(resource)) return null;
+    if (!canRequest(resource)) return {};
     requests += 1;
     const response = await fetchImpl(`https://api.github.com${path}`, { headers, signal: AbortSignal.timeout(20_000) });
     const remainingHeader = response.headers.get('x-ratelimit-remaining');
@@ -273,25 +288,19 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
         if (retryAfter) halted = true;
       }
     }
-    if ([401, 403, 429].includes(response.status)) {
+    const forbidden = response.status === 403 ? await classifyForbiddenResponse(response) : null;
+    if (response.status === 401 || response.status === 429 || forbidden?.kind === 'rate-limit') {
       const retrySeconds = Number(response.headers.get('retry-after'));
-      // 只有整批受限才停机：额度耗尽、次级限额或凭据失效。响应头证明额度仍充足时，
-      // 403 属于当前这一个仓库，交给调用方冷却该项；连续 5 次失败仍会整体停机。
-      if (limitStopsBatch({ status: response.status, quotaRemaining: quotaFromHeader(remainingHeader), retryAfterSeconds: retrySeconds,
-        secondary: response.status === 403 && await isSecondaryRateLimit(response) })) {
-        halted = true;
-        const clock = Date.parse(now());
-        const reset = Date.parse(rates[bucket]?.resetAt);
-        const waitUntil = retrySeconds > 0 ? clock + retrySeconds * 1000 : reset > clock ? reset : clock + 60_000;
-        retryAfter = new Date(Math.max(Date.parse(retryAfter) || 0, waitUntil)).toISOString();
-        warn(`GitHub HTTP ${response.status}; collection stopped${retryAfter ? ` until at least ${retryAfter}` : ''}.`);
-      } else {
-        warn(`${path}: GitHub HTTP ${response.status}; cooling this repository down and continuing.`);
-      }
+      halted = true;
+      const clock = Date.parse(now());
+      const reset = Date.parse(rates[bucket]?.resetAt);
+      const waitUntil = retrySeconds > 0 ? clock + retrySeconds * 1000 : reset > clock ? reset : clock + 60_000;
+      retryAfter = new Date(Math.max(Date.parse(retryAfter) || 0, waitUntil)).toISOString();
+      warn(`GitHub HTTP ${response.status}; collection stopped until at least ${retryAfter}.`);
     }
-    return response;
+    return { response, forbidden };
   }
-  function accept(data, requestedName, fetchedAt) {
+  function accept(data, requestedName, fetchedAt, { accessRecheck = false } = {}) {
     // 永久排除的工程即使被搜索或收割命中，也不写入注册表或发现队列。
     if (isExcludedRepository({ fullName: String(data.full_name || requestedName), githubId: integer(data.id) })) return false;
     const requestedKey = requestedName.toLowerCase();
@@ -300,6 +309,8 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
     const existing = repos.get(String(data.full_name).toLowerCase());
     const compatible = repo => repo && (!incomingId || !integer(repo.githubId) || repo.githubId === incomingId);
     const previous = ids.get(incomingId) || (compatible(requested) ? requested : null) || (compatible(existing) ? existing : null) || {};
+    // 搜索索引可能滞后。已隐藏的工程须由登记项的仓库接口复核，不能凭搜索结果恢复。
+    if (needsAccessRecheck(previous) && !accessRecheck) return false;
     const project = toSnapshotProject(data, fetchedAt, previous);
     const canonicalKey = project.fullName.toLowerCase();
     const isNew = !ids.has(incomingId) && !compatible(requested) && !compatible(existing);
@@ -341,6 +352,12 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
       nextActivity.status[field] = { ...nextActivity.status[field], ...state.starActivity.status[field] };
     }
     for (const repo of state.projects) {
+      // 身份合并会保留旧行的可选字段。只在同一工程恢复公开后解除此前的历史冷却。
+      if (accessRecheck && repo.fullName === project.fullName && repo.availability === 'available') {
+        clearAccessIssue(repo);
+        delete nextActivity.status.historyUnavailable[repo.fullName];
+        delete nextActivity.status.historyAttempts[repo.fullName];
+      }
       repos.set(repo.fullName.toLowerCase(), repo);
       if (repo.githubId) ids.set(repo.githubId, repo);
     }
@@ -362,7 +379,7 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
       if (Date.parse(candidate.nextRetryAt) > Date.parse(now())) continue;
       if (ids.has(candidate.githubId) || (repos.has(key) && compatibleCandidate(repos.get(key), candidate))) { deferred.delete(key); continue; }
       try {
-        const response = await request(`/repos/${candidate.fullName.split('/').map(encodeURIComponent).join('/')}`, 'core');
+        const { response } = await request(`/repos/${candidate.fullName.split('/').map(encodeURIComponent).join('/')}`, 'core');
         if (response?.status === 404) { deferred.delete(key); rejectedCandidates++; continue; }
         if (!response?.ok) throw new Error(response ? `HTTP ${response.status}` : 'request budget exhausted');
         const data = await response.json();
@@ -390,7 +407,7 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
       // harvest runs clear of the secondary rate limit.
       await pace();
       const params = new URLSearchParams({ q: `${scopeQ} ${starsQ}`, sort: 'stars', order: 'desc', per_page: String(perPage), page: String(page) });
-      const response = await request(`/search/repositories?${params}`, 'search');
+      const { response } = await request(`/search/repositories?${params}`, 'search');
       if (!response?.ok) throw new Error(response ? `HTTP ${response.status}` : 'request budget exhausted');
       return response.json();
     };
@@ -468,7 +485,7 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
         if (!canRequest('search') || newlyAdmitted >= maxNewRepositories) break;
         try {
           const params = new URLSearchParams({ q: query, sort: 'stars', order: 'desc', per_page: '100', page: String(page) });
-          const response = await request(`/search/repositories?${params}`, 'search');
+          const { response } = await request(`/search/repositories?${params}`, 'search');
           if (!response?.ok) throw new Error(response ? `HTTP ${response.status}` : 'request budget exhausted');
           const result = await response.json();
           if (!Array.isArray(result.items)) throw new Error('Invalid repository search result');
@@ -514,14 +531,25 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
     if (!canRequest('core')) break;
     const attemptedAt = iso(now());
     try {
-      const response = await request(`/repos/${repo.fullName.split('/').map(encodeURIComponent).join('/')}`, 'core');
-      // 404 与 451（法务下架）是仓库级永久状态；403（仓库被拦截）保留可用性但冷却七天。
-      // 三者都不计入"连续失败"：把它们当整批失败信号时，几个永久被封的仓库足以反复打死整轮。
-      if (response?.status === 404 || response?.status === 451) {
+      // 旧名称可能已转让或被复用，复核优先按稳定 ID 查找原工程。
+      const accessRecheck = needsAccessRecheck(repo);
+      const byId = accessRecheck && integer(repo.githubId) > 0;
+      const path = byId ? `/repositories/${repo.githubId}` : `/repos/${repo.fullName.split('/').map(encodeURIComponent).join('/')}`;
+      const { response, forbidden } = await request(path, 'core');
+      if (forbidden?.kind === 'rate-limit') break; // 全局退避不能让碰巧命中的仓库停用七天。
+      const blocked = forbidden?.kind === 'blocked';
+      if (blocked || response?.status === 404 || response?.status === 451) {
         consecutiveFailures = 0;
         unavailable += 1;
-        repos.set(repo.fullName.toLowerCase(), { ...repo, availability: 'unavailable', lastAttemptAt: attemptedAt,
-          lastError: `HTTP ${response.status}`, nextRetryAt: new Date(Date.parse(attemptedAt) + 7 * DAY_MS).toISOString() });
+        const item = { ...repo, availability: 'unavailable', lastAttemptAt: attemptedAt,
+          lastError: blocked ? 'HTTP 403 Repository access blocked' : `HTTP ${response.status}`,
+          nextRetryAt: new Date(Date.parse(attemptedAt) + 7 * DAY_MS).toISOString() };
+        clearAccessIssue(item);
+        if (blocked) {
+          item.accessIssue = 'blocked';
+          if (forbidden.reason) item.accessReason = forbidden.reason;
+        } else if (response.status === 404) item.accessIssue = 'not-found';
+        repos.set(repo.fullName.toLowerCase(), item);
         warn(`${repo.fullName}: unavailable through the public API (HTTP ${response.status}).`);
         continue;
       }
@@ -534,6 +562,7 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
       }
       if (!response?.ok) throw new Error(response ? `HTTP ${response.status}` : 'request budget exhausted');
       const data = await response.json();
+      if (byId && data.id !== repo.githubId) throw new Error('Repository ID mismatch during access recheck');
       if (isNonPublic(data)) {
         unavailable += 1;
         repos.set(repo.fullName.toLowerCase(), { id: repo.fullName, fullName: repo.fullName, githubId: repo.githubId ?? null,
@@ -545,10 +574,16 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
           availability: 'unavailable', lastError: 'Repository is not public', lastAttemptAt: attemptedAt,
           nextRetryAt: new Date(Date.parse(attemptedAt) + 7 * DAY_MS).toISOString() });
         delete nextHistory[repo.fullName];
+        delete nextActivity.repositories[repo.fullName];
+        delete nextActivity.status.historyUnavailable?.[repo.fullName];
+        delete nextActivity.status.historyAttempts?.[repo.fullName];
         warn(`${repo.fullName}: non-public metadata excluded.`);
         continue;
       }
-      accept(data, repo.fullName, iso(now()));
+      if (accessRecheck && data.private !== false && data.visibility !== 'public') {
+        throw new Error('Repository access recheck lacks public visibility');
+      }
+      accept(data, repo.fullName, iso(now()), { accessRecheck });
     } catch (error) {
       failures += 1;
       consecutiveFailures += 1;

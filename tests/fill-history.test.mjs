@@ -208,6 +208,58 @@ test('空闲元数据名单按最早采样时间排列，排除重点、不可�
   assert.equal(state.pending, 0);
 });
 
+test('只有带访问状态和稳定 ID、到期的不可用工程进入复核，不改变当前公开目录分母', () => {
+  const rows = projects(7);
+  for (const p of rows.slice(1)) {
+    p.availability = 'unavailable';
+    p.nextRetryAt = new Date(NOW - 1).toISOString();
+  }
+  rows[1].accessIssue = 'blocked';
+  rows[2].accessIssue = 'not-found';
+  rows[3].accessIssue = 'blocked';
+  rows[3].nextRetryAt = new Date(NOW + 1).toISOString();
+  rows[4].accessIssue = 'not-found';
+  rows[4].githubId = null;
+  rows[5].accessIssue = 'private';
+  const activity = cache({ 'test/repo-0': behind(0) });
+  const state = inspectHistoryState({ projects: rows }, activity, NOW);
+  assert.equal(state.available, 1);
+  assert.equal(state.metadata.total, 1);
+  assert.equal(state.metadata.totalPending, 0);
+  assert.deepEqual(state.extraMetadataPendingRepositories.sort(), ['test/repo-1', 'test/repo-2']);
+});
+
+test('星史 404 或明确屏蔽会触发一次仓库核验，今日已更新也核验，普通拒绝及限流不下架', async () => {
+  const rows = projects(6);
+  const activity = cache({});
+  const at = new Date(NOW - 1000).toISOString(), retryAfter = new Date(NOW + DAY).toISOString();
+  for (const p of rows) p.fetchedAt = new Date(NOW - 2000).toISOString();
+  rows[4].fetchedAt = new Date(NOW).toISOString();
+  rows[5].nextRetryAt = retryAfter;
+  activity.status.historyUnavailable = { 'test/repo-0': retryAfter, 'test/repo-4': retryAfter };
+  activity.status.historyAttempts = Object.fromEntries(['unavailable', 'blocked', 'forbidden', 'rate-limit', 'unavailable', 'blocked']
+    .map((errorKind, i) => [rows[i].fullName, { githubId: rows[i].githubId, at, retryAfter, errorKind }]));
+  const inspect = async () => inspectHistoryState({ projects: rows }, activity, NOW);
+  const before = await inspect();
+  assert.equal(before.available, 6);
+  assert.equal(before.metadata.totalPending, 0);
+  assert.deepEqual(before.pendingRepositories.filter(p => p.verifyMetadata).map(p => p.fullName).sort(), ['test/repo-0', 'test/repo-1']);
+  for (const profile of ['hot', 'recovery']) {
+    let calls = 0;
+    const result = await runScheduledSync({ profile, inspect, now: () => NOW, report: () => {},
+      fill: async () => ({ requests: 0, reason: 'cooldown-or-upstream-delay' }),
+      collect: async options => {
+        calls++;
+        assert.deepEqual(options.metadataNames.slice().sort(), ['test/repo-0', 'test/repo-1']);
+        return { requests: 2, unavailable: 2, failures: 0, exitCode: 1, retryAfter: profile === 'hot' ? at : null };
+      } });
+    assert.equal(calls, 1);
+    assert.equal(result.exitCode, 0);
+  }
+  for (const row of rows) row.fetchedAt = new Date(NOW).toISOString();
+  assert.ok((await inspect()).pendingRepositories.every(p => !p.verifyMetadata));
+});
+
 test('最旧日界的单仓库延迟不阻塞其余日界，失败项进入冷却且只消耗一次请求', async () => {
   const rows = projects(2);
   const activity = cache({ 'test/repo-0': behind(3), 'test/repo-1': behind(1) });

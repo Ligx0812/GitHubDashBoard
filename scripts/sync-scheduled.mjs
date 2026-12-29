@@ -70,9 +70,14 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
   // 当日验收缺口的定向名单：冷却中的不选，否则会白占本轮名额。
   const retryableMetadataTargets = state => {
     const nowMs = now();
-    return (state?.metadataPendingRepositories || [])
+    const verify = (state.pendingRepositories || []).filter(item => item.verifyMetadata).map(item => item.fullName);
+    const priority = (state.metadataPendingRepositories || [])
       .filter(item => !(Date.parse(item.retryAt) > nowMs)).map(item => item.fullName);
+    return [...new Set([...verify, ...priority])];
   };
+  // 只有不可访问的仓库且没有采样成功时，底层采集器也会返回 1。成功核实下架属于有效进度。
+  const metadataExitCode = result => result.unavailable > 0 && !result.failures && !(Date.parse(result.retryAfter) > now())
+    ? 0 : result.exitCode || 0;
   const backfill = async (stage, { reserve = 0 } = {}) => {
     if (remaining <= 0 || now() >= deadlineAt) return;
     if (blockedUntil > now()) {
@@ -103,8 +108,7 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
   let initial;
   if (profile === 'recovery') {
     // 先复核历史异常及重点工程，再用剩余预算核验当日尚未更新的普通工程。
-    const historyNames = (initialState.pendingRepositories || []).filter(p => p.verifyMetadata).map(p => p.fullName);
-    const priorityMetadataNames = [...new Set([...historyNames, ...retryableMetadataTargets(initialState)])];
+    const priorityMetadataNames = retryableMetadataTargets(initialState);
     const names = [...new Set([...priorityMetadataNames, ...(initialState.extraMetadataPendingRepositories || [])])];
     const metadataBudget = Math.max(0, remaining - capacity.retryablePending);
     if (names.length && metadataBudget > 0 && now() < deadlineAt && !(blockedUntil > now())) {
@@ -116,8 +120,7 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
       if (result.requests > metadataBudget) throw new Error('补偿元数据超出共享预算');
       remaining -= result.requests;
       noteBackoff(result.retryAfter);
-      const resolved = result.unavailable > 0 && !result.failures;
-      exitCode = resolved ? 0 : result.exitCode || 0;
+      exitCode = metadataExitCode(result);
       phases.push({ stage: 'metadata', ...result });
       report(JSON.stringify(phases.at(-1)));
     }
@@ -140,7 +143,7 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
     const expand = targeted && !admission.retryablePending;
     const priorityTargets = retryableMetadataTargets(admissionState);
     // 两组共用同一次采集的额度、截止时间和限流状态；采集器排序时也要保留重点优先级。
-    const metadataTargets = expand ? [...priorityTargets, ...admissionState.extraMetadataPendingRepositories] : priorityTargets;
+    const metadataTargets = expand ? [...new Set([...priorityTargets, ...admissionState.extraMetadataPendingRepositories])] : priorityTargets;
     const options = { ...parseArguments([]), limit: profile === 'full' || expand ? 3000 : 300,
       discover: canDiscover, discoveryPages: 2, maxNewRepositories: canDiscover ? admission.discoveryLimit : 0,
       discoveryPriority: admission.recentDiscoveryNeeded ? 'recent' : null,
@@ -155,7 +158,7 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
       ? { requests: 0, result: 'no-pending-metadata', exitCode: 0 } : await collect(options);
     if (result.requests > options.budget) throw new Error('元数据采集超出共享预算');
     remaining -= result.requests;
-    exitCode = Math.max(exitCode, result.exitCode || 0);
+    exitCode = Math.max(exitCode, metadataExitCode(result));
     // 元数据阶段的全局退避同样传导给后续历史阶段，不能让历史继续撞同一堵墙。
     noteBackoff(result.retryAfter);
     phases.push({ stage: 'metadata', ...result });
