@@ -160,6 +160,7 @@ details[open] > summary > svg { transform: rotate(180deg); }
   grid-template-columns: minmax(0, 1.52fr) minmax(0, 1fr) minmax(0, 1.18fr) minmax(0, 1fr);
 }
 .collection-monitor {
+  grid-template-columns: repeat(2, minmax(0, 1.44fr)) minmax(0, 1.18fr) minmax(0, 1fr);
   padding: 16px 0;
   margin: -6px 0 22px;
   background: var(--surface);
@@ -176,6 +177,11 @@ details[open] > summary > svg { transform: rotate(180deg); }
 .collection-value { align-items: baseline; margin: 5px 0; color: var(--text-soft); }
 .collection-value strong { color: var(--text); font-size: 23px; font-weight: 600; letter-spacing: -.45px; line-height: 1.25; }
 .collection-progress strong { color: var(--accent); }
+.daily-progress .collection-label, .daily-progress .collection-value, .progress-note { flex-wrap: wrap; row-gap: 3px; }
+.daily-progress .collection-value span { white-space: nowrap; }
+.metadata-scope { padding: 1px 6px; border-radius: 5px; color: var(--text-soft); background: var(--surface-hover); font-size: 11px; }
+.progress-note { display: flex; gap: 2px 10px; justify-content: space-between; margin-top: 7px; }
+.progress-note b { color: var(--text-soft); font-weight: 600; }
 #collectionRefresh, #summaryReset { margin-left: auto; font-size: 11px; color: var(--faint); white-space: nowrap; }
 @media (max-width: 1120px) { #collectionRefresh, #summaryReset { display: none; } }
 #collectionState { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 6px; color: var(--text-soft); background: var(--surface-hover); font-size: 11px; }
@@ -186,6 +192,7 @@ details[open] > summary > svg { transform: rotate(180deg); }
 .collection-monitor progress::-webkit-progress-bar { background: var(--border); }
 .collection-monitor progress::-webkit-progress-value { background: var(--progress-color, var(--accent)); border-radius: 4px; }
 .collection-monitor progress::-moz-progress-bar { background: var(--progress-color, var(--accent)); border-radius: 4px; }
+.daily-progress progress { margin-top: 7px; }
 .summary-monitor { grid-column: 1 / -1; padding-top: 14px; margin-top: 14px; border-top: 1px solid var(--border); --progress-color: var(--blue); }
 .summary-monitor .collection-progress strong { color: var(--progress-color); }
 .collection-monitor:is([data-summary="empty"], [data-summary="offline"]) .summary-monitor { --progress-color: var(--warning); }
@@ -347,6 +354,12 @@ details[open] > summary > svg { transform: rotate(180deg); }
   .category-results button { min-height: 34px; flex: 1 0 42%; }
   #categoryHistory .history-group ul { grid-template-columns: minmax(0, 1fr); }
   #categoryHistory .history-counts { flex-wrap: wrap; gap: 6px; }
+}
+@media (max-width: 460px) {
+  .daily-progress .collection-value { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .daily-progress .collection-value span { min-height: 1.55em; }
+  .daily-progress .collection-label { gap: 4px; }
+  .metadata-scope { padding-inline: 4px; }
 }
 @media (max-width: 420px) {
   .collection-item, .summary-breakdown { padding: 10px; }

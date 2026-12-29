@@ -19,7 +19,7 @@ function watchAtOrAfter(ms, interval) {
 /** 估算下次可发起采集的时刻。守护的只读巡检和保护期内的空跑不计入。 */
 export function nextCollection({
   now, times = REGULAR_TIMES, intervalMinutes = 15, lastStartedAt, retryAfter,
-  recoveryAt, pending = 0, recoveryEnabled = true,
+  recoveryAt, pending = 0, recoveryEnabled = true, discoveryPlanned = false,
 }) {
   if (!Number.isFinite(now) || !Array.isArray(times)) return null;
   const schedule = times.filter(time => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time));
@@ -35,7 +35,7 @@ export function nextCollection({
     return at < earliest ? at + DAY : at;
   }));
 
-  if (recoveryEnabled && pending > 0 && Number.isSafeInteger(intervalMinutes) && intervalMinutes > 0
+  if (recoveryEnabled && (pending > 0 || discoveryPlanned) && Number.isSafeInteger(intervalMinutes) && intervalMinutes > 0
       && schedule.some(time => time >= '08:00')) {
     const interval = intervalMinutes * MINUTE;
     let watch = watchAtOrAfter(Math.max(earliest, timestamp(recoveryAt)), interval);
@@ -44,7 +44,7 @@ export function nextCollection({
       const plan = planRecovery({ pending }, {
         now: watch, lastStartedAt: Number.isFinite(last) ? new Date(last).toISOString() : null, regularTimes: schedule,
       });
-      if (plan.due) return { at: new Date(watch).toISOString(), kind: 'recovery' };
+      if (plan.due) return { at: new Date(watch).toISOString(), kind: discoveryPlanned ? 'discovery' : 'recovery' };
       watch = watchAtOrAfter(Date.parse(plan.nextRunAt), interval);
     }
   }

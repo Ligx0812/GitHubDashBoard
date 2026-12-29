@@ -72,16 +72,18 @@
             <article class="metric-card"><div class="metric-header"><span class="metric-label" id="growthMetricLabel">一周新增 Stars · 已覆盖样本</span><svg aria-hidden="true"><use href="#icon-star"/></svg></div><div class="metric-value-row"><strong id="weeklyStars">—</strong></div><div class="metric-foot metric-coverage" id="growthCoverage">等待历史基线</div></article>
           </section>
         </details>
-        <section class="collection-monitor" id="collectionMonitor" aria-label="增星采集、中文摘要与工程分类" data-state="loading">
-          <div class="collection-item collection-progress">
-            <div class="collection-label">今日增星采集<span id="collectionState" role="status">读取中</span><span id="collectionRefresh" title="北京时间，每 30 秒检查一次"></span></div>
+        <section class="collection-monitor" id="collectionMonitor" aria-label="增星历史、工程基础信息、中文摘要与工程分类" data-state="loading">
+          <div class="collection-item collection-progress daily-progress" role="group" aria-label="今日增星历史">
+            <div class="collection-label">增星历史<span id="collectionState" role="status">读取中</span><span id="collectionRefresh" title="北京时间，每 30 秒检查一次"></span></div>
             <div class="collection-value"><strong id="collectionPercent">—</strong><span id="collectionCount"></span></div>
             <progress id="collectionBar" max="100" value="0" aria-label="今日增星历史采集进度"></progress>
+            <div class="collection-note progress-note"><span>待更新 <b id="collectionPending">—</b> 个</span><span id="collectionDetail">等待采集记录</span></div>
           </div>
-          <div class="collection-item">
-            <div class="collection-label">未更新工程</div>
-            <div class="collection-value"><strong id="collectionPending">—</strong><span>个</span></div>
-            <div class="collection-note" id="collectionDetail">等待采集记录</div>
+          <div class="collection-item collection-progress daily-progress" id="metadataMonitor" role="group" aria-label="全目录工程基础信息每日更新进度">
+            <div class="collection-label" title="统计北京时间今天零点以来已更新基础信息的全部可用工程">今日基础信息<span class="metadata-scope">全目录</span></div>
+            <div class="collection-value"><strong id="metadataPercent">—</strong><span id="metadataCount"></span></div>
+            <progress id="metadataBar" max="100" value="0" aria-label="今日基础信息更新进度"></progress>
+            <div class="collection-note progress-note"><span>待更新 <b id="metadataPending">—</b> 个</span><span id="metadataDetail">等待更新记录</span></div>
           </div>
           <div class="collection-item">
             <div class="collection-label">GitHub API 剩余</div>

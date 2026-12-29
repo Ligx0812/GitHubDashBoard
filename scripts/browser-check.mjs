@@ -144,6 +144,7 @@ const STATE = `(() => {
     mode: window.githubPulse?.getMode?.() || '',
     collection: document.querySelector('#collectionMonitor')?.dataset.state || '',
     collectionPending: document.querySelector('#collectionPending')?.textContent || '',
+    metadataPending: document.querySelector('#metadataPending')?.textContent || '',
     summaryRemaining: document.querySelector('#summaryRemaining')?.textContent || '',
     summaryMissing: document.querySelector('#summaryMissing')?.textContent || '',
     precomputed: status.includes('预计算首屏'),
@@ -282,7 +283,7 @@ async function main() {
             opportunity: ['#opportunity', '#opportunityTable > :first-child'],
             activity: ['#activity', '#activityTabs [data-date]', '#activityList', '#activityList .activity-item .repo-link, #activityList .empty-state'],
             overview: ['#overview', '#overviewHeading', '.overview-back', '.provenance-bar', '#metricsDisclosure',
-              '#collectionMonitor', '#summaryMonitor', '#summaryBreakdown', '#categoryMonitor'],
+              '#collectionMonitor', '#metadataMonitor', '#summaryMonitor', '#summaryBreakdown', '#categoryMonitor'],
           };
           if (!matchMedia('(max-width: 700px)').matches) pages.overview.push('#sourceLabel', '#trackedCount');
           const wrongVisibility = Object.entries(pages).flatMap(([view, selectors]) =>
@@ -373,6 +374,18 @@ async function main() {
     const shootView = async (name) => {
       await evaluate(`Promise.all([...document.querySelectorAll('.nav-item')].flatMap(a => a.getAnimations().map(t => t.finished))).then(() => true)`);
       await shoot(name);
+    };
+    const checkDailyProgress = async layout => {
+      check(layout + '增星历史与全目录基础信息分别显示进度和待更新数，缺少记录保留空值', await evaluate(`(() => {
+        const cards = [...document.querySelectorAll('#collectionMonitor > .daily-progress')];
+        if (cards.length !== 2 || !cards.every(el => el.checkVisibility() && el.scrollWidth <= el.clientWidth + 1)) return false;
+        const read = key => document.querySelector('#metadata' + key).textContent.replaceAll(',', '');
+        const pending = read('Pending'), rate = read('Percent'), count = read('Count');
+        if (pending === '—') return rate === '—' && !count && read('Detail').includes('暂无');
+        const [done, total] = count.split(' / ').map(Number);
+        return done + Number(pending) === total && (total === 0 ? rate === '—'
+          : Math.abs(parseFloat(rate) - done * 100 / total) <= 0.11 && (pending === '0') === (rate === '100.0%'));
+      })()`));
     };
     const checkCategory = async mobile => {
       const layout = mobile ? '手机' : '桌面';
@@ -578,6 +591,7 @@ async function main() {
     check('服务端目录、榜单与业务数据已加载', report.final.directoryRows >= minDirectoryRows && report.final.surgeRows > 0 && report.final.businessRows > 0 && report.final.tracked !== '', report.final);
     const initialTime = await evaluate('performance.timeOrigin');
     await clickView('overview', '数据概览独立显示，标题和导航一致，榜单隐藏');
+    await checkDailyProgress('桌面');
     await shootView('overview.png');
     const statusRequests = async () => (await evaluate(STATE)).resources.filter(r => r.path === '/api/collection-status').length;
     await waitForValue(() => evaluate(`document.querySelector('#overviewRefresh')?.disabled === false`), 4000);
@@ -606,6 +620,7 @@ async function main() {
     await sleep(150);
     await checkBoards(true);
     await clickView('overview', '手机可从榜单导航进入独立的数据概览');
+    await checkDailyProgress('手机');
     check('手机上无需展开采样统计即可查看全部采集和摘要指标', await evaluate(`(() => {
       const items = [...document.querySelectorAll('#collectionMonitor > .collection-item, #summaryMonitor .collection-item, #summaryBreakdown .summary-group, #summaryRun, #summaryBreakdown, .summary-total')];
       return !document.querySelector('#metricsDisclosure').open && items.length === 15 && items.every(el => {
@@ -621,7 +636,8 @@ async function main() {
       toggle.click();
       return shown && !document.querySelector('#metricsDisclosure').open;
     })()`));
-    await evaluate(`document.querySelector('#collectionMonitor').scrollIntoView({block:'center',behavior:'instant'})`);
+    await evaluate(`window.scrollBy({top: document.querySelector('#collectionMonitor').getBoundingClientRect().top
+      - document.querySelector('.topbar').getBoundingClientRect().bottom - 12, behavior: 'instant'})`);
     await shoot('collection-mobile.png');
     await checkCategory(true);
     const unopened = await evaluate(STATE);
@@ -784,6 +800,7 @@ async function main() {
     check('预计算/接口/目录缺失时回退完整加载', report.fallback.resources.some((entry) => entry.name === 'github-snapshot.json'), report.fallback);
     check('回退后进入完整模式', report.fallback.mode === 'full', report.fallback);
     check('无监控源时不伪造进度', report.fallback.collection === 'unavailable' && report.fallback.collectionPending === '—'
+      && report.fallback.metadataPending === '—'
       && report.fallback.summaryRemaining === '—' && report.fallback.summaryMissing === '—', report.fallback);
     ws.close();
   } catch (error) {

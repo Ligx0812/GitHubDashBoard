@@ -106,6 +106,43 @@ test('旧发布快照只可使用同截止日、相同样本的月榜覆盖，�
   }
 });
 
+test('基础信息显示全目录与重点缺口，零点不沿用昨天的完成数，增星换日不干扰当日进度', async t => {
+  const { task, data, setTime, read } = fixture(t);
+  const cutoff = '2026-12-27T16:00:00.000Z';
+  task('daily-state.json', { ...checkpoint, metadata: { total: 120, available: 10, pending: 0 } });
+  assert.equal((await read()).metadata, null);
+  setTime('2026-12-28T00:02:00+08:00');
+  const metadata = { cutoff, total: 120, totalPending: 80, available: 10, pending: 2 };
+  data('precomputed.json', { generatedAt: cutoff, windowEnd: target, metrics: { tracked: 120, metadata } });
+  assert.deepEqual((await read()).metadata, { cutoff, available: 120, completed: 40, pending: 80,
+    priorityRequired: 10, priorityPending: 2 });
+  task('daily-state.json', { ...checkpoint, checkedAt: '2026-12-28T00:01:00+08:00', metadata: { ...metadata, totalPending: 44 } });
+  setTime('2026-12-28T08:00:00+08:00');
+  const current = await read();
+  assert.equal(current.metadata.pending, 44);
+  assert.equal(current.completed, 0);
+  setTime('2026-12-29T00:00:00+08:00');
+  assert.equal((await read()).metadata, null);
+});
+
+test('运行中基础信息独立跟随最新入库批次，普通工程未更新也可触发补采', async t => {
+  const { task, data, setTime, read } = fixture(t);
+  const cutoff = '2026-12-26T16:00:00.000Z';
+  const metadata = { cutoff, total: 120, totalPending: 60, available: 10, pending: 0 };
+  task('daily-state.json', { ...checkpoint, pending: 0, metadata });
+  task('last-start.json', { profile: 'hot', startedAt: '2026-12-27T01:10:04Z' });
+  data('.sync.lock', { acquiredAt: '2026-12-27T01:10:03Z' });
+  task('2026-12-27-091000.log', { stage: 'metadata-checkpoint', at: '2026-12-27T01:14:00Z',
+    metadata: { cutoff, total: 120, totalPending: 20 } });
+  assert.equal((await read()).metadata.completed, 100);
+  setTime('2026-12-27T16:30:00+08:00');
+  task('task-registration.json', { ...schedule, Times: ['00:05', '15:40'], Watchdog: { IntervalMinutes: 15 } });
+  assert.equal((await read()).next.kind, 'recovery');
+  task('daily-state.json', { ...checkpoint, pending: 0, complete: true, discoveryPlanned: true,
+    nextRunAt: '2026-12-27T09:12:00Z', metadata: { ...metadata, totalPending: 0 } });
+  assert.deepEqual((await read()).next, { kind: 'discovery', at: '2026-12-27T09:15:00.000Z' });
+});
+
 test('未注册或已禁用时不预测下一轮，无数据时保留未知值', async t => {
   const { task, read } = fixture(t);
   const empty = await read();

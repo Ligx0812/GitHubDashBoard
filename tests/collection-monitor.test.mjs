@@ -21,6 +21,77 @@ const summary = {
   coverage: { total: 13740, covered: 31, missing: 13709 },
 };
 
+const metadata = {
+  cutoff: '2026-12-26T16:00:00Z', available: 13740, completed: 10305, pending: 3435,
+  priorityRequired: 120, priorityPending: 24,
+};
+
+test('全目录基础信息与增星历史独立统计，重点工程仅作为待更新数的补充', () => {
+  const { root, text } = monitor();
+  const field = name => root.querySelector('#metadata' + name);
+  const show = data => renderCollection(root, { ...current, metadata: data }, NOW);
+  show(metadata);
+  assert.equal(text('Percent'), '44.1%');
+  assert.equal(text('Pending'), '7,676');
+  assert.equal(field('Percent').textContent, '75.0%');
+  assert.equal(field('Count').textContent, '10,305 / 13,740');
+  assert.equal(field('Pending').textContent, '3,435');
+  assert.equal(field('Bar').value, 75);
+  assert.match(field('Bar')['aria-valuetext'], /已更新 10305 个，共 13740 个，待更新 3435 个/);
+  assert.match(field('Detail').textContent, /重点 24 个/);
+  show({ ...metadata, completed: 13739, pending: 1 });
+  assert.equal(field('Percent').textContent, '99.9%');
+  assert.doesNotMatch(field('Detail').textContent, /重点/);
+  show({ ...metadata, completed: 13740, pending: 0, priorityPending: 0 });
+  assert.equal(field('Percent').textContent, '100.0%');
+  assert.equal(field('Pending').textContent, '0');
+  assert.equal(field('Detail').textContent, '全部已更新');
+  show({ ...metadata, available: 0, completed: 0, pending: 0 });
+  assert.equal(field('Percent').textContent, '—');
+  assert.equal(field('Detail').textContent, '暂无可用工程');
+  for (const invalid of [null, { ...metadata, cutoff: current.target }, { ...metadata, pending: 0 },
+    { ...metadata, completed: -1, pending: 13741 }]) {
+    show(invalid);
+    assert.equal(field('Percent').textContent, '—');
+    assert.equal(field('Count').textContent, '');
+    assert.equal(field('Pending').textContent, '—');
+    assert.equal(field('Bar').value, 0);
+    assert.equal(field('Detail').textContent, '暂无当日记录');
+    assert.equal(text('Pending'), '7,676');
+  }
+});
+
+test('基础信息复用采集轮询，断网时按北京时间零点清除旧值，08:00 仅增星换日', async () => {
+  const { root, text } = monitor();
+  const field = name => root.querySelector('#metadata' + name).textContent;
+  let tick, calls = 0, clock = NOW, next = metadata;
+  await startCollectionMonitor(root, { page: { addEventListener() {} }, now: () => clock,
+    interval(callback) { tick = callback; },
+    fetchImpl: async url => {
+      calls++;
+      if (!next || url !== './api/collection-status') return new Response('', { status: 503 });
+      return Response.json({ ...current, asOf: new Date(clock).toISOString(), metadata: next });
+    } });
+  assert.equal(calls, 1);
+  assert.equal(field('Percent'), '75.0%');
+  next = null;
+  clock = Date.parse('2026-12-27T16:00:00Z');
+  await tick();
+  assert.equal(field('Percent'), '—');
+  assert.equal(text('Percent'), '44.1%');
+  next = { ...metadata, cutoff: new Date(clock).toISOString(), completed: 0, pending: 13740 };
+  await tick();
+  assert.equal(field('Percent'), '0.0%');
+  assert.equal(field('Pending'), '13,740');
+  assert.equal(calls, 3);
+  next = null;
+  clock = Date.parse('2026-12-28T00:00:00Z');
+  await tick();
+  assert.equal(text('Percent'), '—');
+  assert.equal(field('Pending'), '13,740');
+  assert.equal(field('Detail'), '上次记录');
+});
+
 test('摘要与增星进度共用一次轮询，自动补齐后同步更新名额和当前目录缺口', async () => {
   const { root } = monitor();
   const field = name => root.querySelector('#summary' + name);
@@ -272,6 +343,8 @@ test('进度、剩余工程、GitHub 核心额度和补采时间均按实际数�
   assert.equal(text('Kind'), '补采');
   assert.equal(text('When'), '今天 · 北京时间');
   assert.match(root.querySelector('#collectionBar')['aria-valuetext'], /6064/);
+  renderCollection(root, { ...current, next: { ...current.next, kind: 'discovery' } }, NOW);
+  assert.equal(text('Kind'), '发现新工程');
 });
 
 test('零额度、过期额度与未知进度分开显示，无缺口才显示 100%', () => {
@@ -330,9 +403,11 @@ test('静态站可使用同一统计日的状态快照，不把旧数据当作�
   const { root, text } = monitor();
   await startCollectionMonitor(root, { page: { addEventListener() {} }, now: () => NOW, interval() {},
     fetchImpl: async url => url.includes('/api/') ? new Response('', { status: 404 })
-      : Response.json({ scheduler: { dailyState: { ...current, required: current.available, windowEnd: current.target } } }) });
+      : Response.json({ scheduler: { dailyState: { ...current, required: current.available, windowEnd: current.target,
+        metadata: { total: 120, totalPending: 30, cutoff: metadata.cutoff, pending: 2, available: 8 } } } }) });
   assert.equal(text('State'), '上次记录');
   assert.equal(text('Pending'), '7,676');
   assert.equal(text('Next'), '—');
+  assert.equal(root.querySelector('#metadataPercent').textContent, '75.0%');
   assert.match(text('Reset'), /缓存/);
 });

@@ -2,6 +2,7 @@ import { createSummaryHistory } from './summary-history.js';
 import { createCategoryHistory, renderClassification } from './category-history.js';
 
 const DAY = 86400000;
+const BEIJING = 8 * 3600000;
 const POLL_MS = 30_000;
 const number = value => value.toLocaleString('zh-CN');
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -11,7 +12,7 @@ const groupIds = { surge: 'Surge', newGrowth: 'NewGrowth', ecommerce: 'Ecommerce
 const runLabels = { complete: '', 'quota-used': '额度用完', paused: '已暂停', 'day-ended': '已跨日', superseded: '已换榜' };
 const labels = { running: '采集中', paused: '等待额度', complete: '已完成', waiting: '待采集',
   unconfigured: '未配置', offline: '上次记录', unavailable: '暂无记录' };
-const local = ms => new Date(ms + 8 * 3600000).toISOString();
+const local = ms => new Date(ms + BEIJING).toISOString();
 const clock = ms => local(ms).slice(11, 16);
 const dayLabel = (at, now) => local(at).slice(0, 10) === local(now).slice(0, 10) ? '今天'
   : local(at).slice(0, 10) === local(now + DAY).slice(0, 10) ? '明天' : local(at).slice(5, 10);
@@ -19,10 +20,13 @@ const dayLabel = (at, now) => local(at).slice(0, 10) === local(now).slice(0, 10)
 // 静态部署可读取最近一次任务记录，过期记录不当作今天的进度。
 function savedStatus(data, now) {
   const day = data?.scheduler?.dailyState;
-  if (Date.parse(day?.target) !== Math.floor(now / DAY) * DAY || day.required !== day.available) return null;
+  const m = day?.metadata;
+  const metadata = m && { available: m.total, completed: m.total - m.totalPending, pending: m.totalPending,
+    priorityRequired: m.available, priorityPending: m.pending, cutoff: m.cutoff };
+  if (Date.parse(day?.target) !== Math.floor(now / DAY) * DAY || day.required !== day.available) return { metadata };
   const pending = now - Date.parse(day.windowEnd) < DAY ? day.pending : day.available;
   return { state: 'offline', target: day.target, available: day.available, pending, completed: day.available - pending,
-    checkedAt: day.checkedAt, cooldown: day.cooldownPending, quota: day.quota };
+    checkedAt: day.checkedAt, cooldown: day.cooldownPending, quota: day.quota, metadata };
 }
 
 function renderSummaryDetails(item, text, groups, run, now) {
@@ -97,6 +101,38 @@ function renderSummary(root, summary, now, offline) {
   renderSummaryDetails(item, text, summary?.groups, summary?.lastBackfill, now);
 }
 
+function validProgress(data) {
+  return data && [data.available, data.completed, data.pending].every(count)
+    && data.completed + data.pending === data.available;
+}
+
+function renderProgress(root, prefix, data) {
+  const item = id => root.querySelector('#' + prefix + id);
+  const percent = data?.available ? data.completed / data.available * 100 : null;
+  // 仅剩少量工程时，不能把未完成的进度四舍五入成 100%。
+  item('Percent').textContent = percent == null ? '—' : (data.pending ? Math.min(percent, 99.9) : 100).toFixed(1) + '%';
+  item('Count').textContent = data ? number(data.completed) + ' / ' + number(data.available) : '';
+  item('Pending').textContent = data ? number(data.pending) : '—';
+  const bar = item('Bar');
+  bar.value = percent ?? 0;
+  bar.setAttribute('aria-valuetext', data ? `已更新 ${data.completed} 个，共 ${data.available} 个，待更新 ${data.pending} 个` : '暂无采集进度');
+}
+
+function renderMetadata(root, data, now, offline) {
+  if (!root.querySelector('#metadataMonitor')) return;
+  // 基础信息按北京时间零点换日，增星统计日则从北京时间 08:00 开始。
+  const midnight = Math.floor((now + BEIJING) / DAY) * DAY - BEIJING;
+  const valid = Date.parse(data?.cutoff) === midnight && validProgress(data);
+  renderProgress(root, 'metadata', valid ? data : null);
+  const detail = root.querySelector('#metadataDetail');
+  const priority = valid && count(data.priorityRequired) && count(data.priorityPending) && data.priorityRequired > 0
+    && data.priorityPending <= Math.min(data.pending, data.priorityRequired)
+    && data.priorityRequired - data.priorityPending <= data.completed;
+  detail.textContent = !valid ? '暂无当日记录' : offline ? '上次记录' : !data.available ? '暂无可用工程'
+    : !data.pending ? '全部已更新' : priority ? '其中重点 ' + number(data.priorityPending) + ' 个' : '北京时间零点起';
+  detail.title = priority ? `重点工程共 ${number(data.priorityRequired)} 个，待更新 ${number(data.priorityPending)} 个` : '';
+}
+
 export function renderCollection(root, data, now) {
   const item = id => root.querySelector('#collection' + id);
   const text = (id, value) => {
@@ -104,19 +140,13 @@ export function renderCollection(root, data, now) {
     if (el.textContent !== value) el.textContent = value;
   };
   const current = Date.parse(data?.target) === Math.floor(now / DAY) * DAY;
-  const valid = current && count(data.available) && count(data.completed) && count(data.pending)
-    && data.completed + data.pending === data.available;
+  const valid = current && validProgress(data);
   const state = Object.hasOwn(labels, data?.state) && current ? data.state : 'unavailable';
   root.dataset.state = state;
   text('State', labels[state]);
   text('Refresh', state === 'offline' || state === 'unavailable' ? '' : local(now).slice(11, 19) + ' 刷新');
-  const percent = valid && data.available ? data.completed / data.available * 100 : null;
-  // 最后几个工程还未入库时，避免四舍五入误报 100%。
-  text('Percent', percent == null ? '—' : (data.pending ? Math.min(percent, 99.9) : 100).toFixed(1) + '%');
-  text('Count', valid ? number(data.completed) + ' / ' + number(data.available) : '');
-  item('Bar').value = percent ?? 0;
-  item('Bar').setAttribute('aria-valuetext', valid ? `已更新 ${data.completed} 个，共 ${data.available} 个` : '暂无采集进度');
-  text('Pending', valid ? number(data.pending) : '—');
+  renderProgress(root, 'collection', valid ? data : null);
+  renderMetadata(root, data?.metadata, now, data?.state === 'offline');
   const checked = Date.parse(data?.checkedAt);
   const updated = Number.isFinite(checked) ? clock(checked) + ' 更新' : '按已入库数据统计';
   text('Detail', !valid ? '暂无当日记录' : state === 'offline' ? updated
@@ -139,7 +169,7 @@ export function renderCollection(root, data, now) {
   const next = Date.parse(data?.next?.at);
   const scheduled = next > now && state !== 'offline';
   text('Next', scheduled ? clock(next) : '—');
-  text('Kind', scheduled ? (data.next.kind === 'recovery' ? '补采' : '定时') : '');
+  text('Kind', scheduled ? (data.next.kind === 'discovery' ? '发现新工程' : data.next.kind === 'recovery' ? '补采' : '定时') : '');
   text('When', scheduled ? dayLabel(next, now) + ' · 北京时间' : '暂无可用计划');
   renderSummary(root, data?.summary, now, state === 'offline');
   renderClassification(root, data?.classification, now, state === 'offline');
@@ -172,9 +202,10 @@ export function startCollectionMonitor(root, { page = document, fetchImpl = fetc
         void refreshCategories?.(data.classification?.lastBackfill?.at);
         if (data.publishedAt) onPublication(data.publishedAt);
       } else {
-        const saved = last && Date.parse(last.target) === Math.floor(now() / DAY) * DAY ? { ...last, state: 'offline' }
+        const saved = last && Date.parse(last.target) === Math.floor(now() / DAY) * DAY ? last
           : savedStatus(await request('./src/data/status.json'), now());
-        renderCollection(root, saved, now());
+        // 北京时间 08:00 后昨日增星进度失效，今天零点后的基础信息仍可显示为上次记录。
+        renderCollection(root, { ...saved, state: 'offline', metadata: saved?.metadata ?? last?.metadata }, now());
       }
     } finally {
       busy = false;

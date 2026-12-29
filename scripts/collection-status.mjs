@@ -4,6 +4,7 @@ import { createDashboardQuota } from './dashboard-quota.mjs';
 import { nextCollection } from './next-collection.mjs';
 import { CORE_RESERVE } from './scheduled-policy.mjs';
 import { coversLatestWindow } from '../src/data/star-activity.js';
+import { metadataDayStart } from '../src/data/collection-coverage.js';
 
 const DAY = 86400000;
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -22,6 +23,22 @@ function publishedPending({ metrics, windowEnd, boards }) {
     board?.field === 'monthAdded' && board.windowEnd === windowEnd && board.coverage?.candidates === tracked);
   const eligible = month?.coverage?.eligible;
   return count(eligible) && count(weekKnown) && eligible <= weekKnown && weekKnown <= tracked ? tracked - eligible : null;
+}
+
+// 兼容没有全目录计数的旧日志。缺失时不使用重点工程进度代替。
+function metadataProgress(sources, now) {
+  const start = metadataDayStart(now);
+  const records = sources.filter(s => s?.metadata && Date.parse(s.at) <= now)
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  for (const { metadata: m, at } of records) {
+    if (!count(m.total) || !count(m.totalPending) || m.totalPending > m.total ||
+        Date.parse(m.cutoff) !== start || Date.parse(at) < start) continue;
+    const priority = count(m.available) && m.available <= m.total && count(m.pending)
+      && m.pending <= m.available && m.pending <= m.totalPending;
+    return { cutoff: iso(m.cutoff), available: m.total, completed: m.total - m.totalPending, pending: m.totalPending,
+      priorityRequired: priority ? m.available : null, priorityPending: priority ? m.pending : null };
+  }
+  return null;
 }
 
 // 每次定时任务的标准输出中，只有成功保存一批之后才有带 available/pending 的事件。
@@ -44,6 +61,7 @@ async function activeBatch(directory, started, recovery) {
       && count(event.available) && count(event.pending) && event.pending <= event.available);
     const core = events.find(event => event?.stage === 'core-quota' && count(event.remaining));
     return {
+      metadataEvent: events.findLast(event => event?.stage === 'metadata-checkpoint' && event.metadata),
       progress: batch && { ...batch, checkedAt: iso(batch.at) || info.mtime.toISOString(), windowEnd: batch.cutoff },
       // 已有请求时，轮前余额已失效，旧版日志缺少响应头则沿用守护记录。
       quota: batch ? batch.quota : core && { ...core, observedAt: new Date(started).toISOString() },
@@ -66,7 +84,7 @@ export function createCollectionStatus({ root, now = Date.now, getQuota = create
     const snapshot = await readJson(path);
     if (!snapshot?.metrics) return null;
     published = { mtime: info.mtimeMs, generatedAt: iso(snapshot.generatedAt), windowEnd: iso(snapshot.windowEnd),
-      available: snapshot.metrics.tracked, pending: publishedPending(snapshot) };
+      available: snapshot.metrics.tracked, pending: publishedPending(snapshot), metadata: snapshot.metrics.metadata };
     return published;
   }
   return async function collectionStatus() {
@@ -96,16 +114,20 @@ export function createCollectionStatus({ root, now = Date.now, getQuota = create
     const blockedUntil = [retryAfter, quota?.remaining <= CORE_RESERVE ? quota?.resetAt : null]
       .filter(value => Date.parse(value) > clock).sort().at(-1) || null;
     const watch = registration?.Watchdog;
+    const metadata = metadataProgress([batch?.metadataEvent, batch?.progress,
+      { at: daily?.checkedAt, metadata: daily?.metadata },
+      { at: snapshot?.generatedAt, metadata: snapshot?.metadata }], clock);
     const next = registration?.Daily && registration.State !== 'Disabled' && Array.isArray(registration.Times)
       ? nextCollection({ now: now(), times: registration.Times, intervalMinutes: watch?.IntervalMinutes,
         lastStartedAt: last?.startedAt, retryAfter: blockedUntil, recoveryAt: today?.nextRunAt,
-        pending: today?.complete && !running ? 0 : (pending || today?.metadata?.pending || 0),
+        pending: today?.complete && !running ? 0 : (pending || metadata?.pending || today?.metadata?.pending || 0),
+        discoveryPlanned: today?.discoveryPlanned,
         recoveryEnabled: Boolean(watch) && watch.State !== 'Disabled' }) : null;
     const state = running ? 'running' : pending === 0 && available ? 'complete' : blockedUntil ? 'paused'
       : !next ? 'unconfigured' : 'waiting';
     // 公开接口只返回汇总指标，不能返回任务账号、仓库缺口明细、错误原文或锁信息。
     return { schemaVersion: 1, asOf: new Date(now()).toISOString(), target, state, available, completed, pending,
       cooldown, checkedAt: iso(progress?.checkedAt || progress?.generatedAt), publishedAt: snapshot?.generatedAt || null,
-      quota, next };
+      metadata, quota, next };
   };
 }

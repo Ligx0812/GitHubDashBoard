@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assembleSnapshot, growthWindowEnd, needsCategoryReview } from './github-data.js';
 import { coversLatestWindow } from './star-activity.js';
+import { metadataCoverage } from './collection-coverage.js';
 import { BUSINESS_VERTICALS, businessMaintenanceLabel, businessWindowLabel, selectBusinessProjects } from './business-verticals.js';
 
 export const PRECOMPUTED_FILE = 'precomputed.json';
@@ -74,6 +75,7 @@ function summarizeMetrics(available, windowEnd, now) {
   const pushes = available.filter(project => project.pushedAt && Number.isFinite(Date.parse(project.pushedAt)));
   const recent = pushes.filter(project => now - Date.parse(project.pushedAt) >= 0 && now - Date.parse(project.pushedAt) <= 86_400_000);
   return { tracked: available.length, pushes: pushes.length, newToday: pushes.length ? recent.length : null, weekKnown: week.length, historyCompleteCount,
+    metadata: metadataCoverage(available, now).metrics,
     weeklyStars: week.length ? week.reduce((sum, project) => sum + project.weekAdded, 0) : null };
 }
 // 与 app.js 的 directoryProjects / serve.mjs 的 orderDirectory 完全一致：

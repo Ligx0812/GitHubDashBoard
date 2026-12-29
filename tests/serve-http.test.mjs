@@ -234,8 +234,10 @@ test('采集状态接口仅公开汇总字段，禁止缓存、跨站请求及�
   mkdirSync(dir, { recursive: true });
   const checkedAt = new Date().toISOString();
   const resetAt = hoursAgo(-1);
+  const cutoff = new Date(Math.floor((Date.parse(checkedAt) + 28800000) / 86400000) * 86400000 - 28800000).toISOString();
   writeFileSync(join(dir, 'daily-state.json'), JSON.stringify({
     target: WINDOW_END, windowEnd: WINDOW_END, checkedAt, available: 120, pending: 30, cooldownPending: 4,
+    metadata: { cutoff, total: 120, totalPending: 46, available: 33, pending: 9, debug: 'private-marker-meta' },
     pendingRepositories: [{ fullName: 'private-marker/repo' }], lastRun: { error: 'private-marker-error' },
     quota: { remaining: 4250, limit: 5000, resetAt, observedAt: checkedAt, detail: 'private-marker-quota' },
   }));
@@ -255,8 +257,9 @@ test('采集状态接口仅公开汇总字段，禁止缓存、跨站请求及�
   const status = JSON.parse(body);
   assert.deepEqual(Object.keys(status).sort(), [
     'schemaVersion', 'asOf', 'target', 'state', 'available', 'completed', 'pending',
-    'cooldown', 'checkedAt', 'publishedAt', 'quota', 'next', 'summary', 'classification',
+    'cooldown', 'checkedAt', 'publishedAt', 'metadata', 'quota', 'next', 'summary', 'classification',
   ].sort());
+  assert.deepEqual(status.metadata, { cutoff, available: 120, completed: 74, pending: 46, priorityRequired: 33, priorityPending: 9 });
   assert.equal(status.schemaVersion, 1);
   assert.deepEqual(status.classification.coverage, { total: 2, covered: 2, missing: 0, byReadme: 0 });
   assert.deepEqual(Object.keys(status.summary).sort(), ['day', 'resetAt', 'backfillMode', 'usage', 'coverage', 'focus', 'groups', 'lastBackfill'].sort());
