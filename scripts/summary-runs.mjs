@@ -1,6 +1,7 @@
 import { mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { projectId } from './readme-service.mjs';
+import { localDay } from './deepseek-summary.mjs';
 
 const STATE = 'backfill-state.json';
 const statuses = new Set(['complete', 'paused', 'quota-used', 'day-ended', 'superseded']);
@@ -57,6 +58,38 @@ async function readLog(cacheDir, state) {
     await file?.close();
   }
   return events.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+}
+
+// 按额度重置使用的服务器本地时间比较。至少两天有上午、下午且覆盖当前时段的观测，
+// 才能把低新增用作提前释放额度的依据。缺失的新增数不算零，状态与日志按批次去重。
+export async function readSummaryDemand(cacheDir, now) {
+  const date = new Date(now);
+  const hour = date.getHours();
+  const days = new Map();
+  for (let i = 1; i <= 3; i++) {
+    const past = new Date(date);
+    past.setDate(date.getDate() - i);
+    days.set(localDay(past), { morning: false, later: false, added: 0 });
+  }
+  const events = await readLog(cacheDir, await readState(cacheDir));
+  const seen = new Set();
+  let recent = 0;
+  for (const event of events) {
+    const at = Date.parse(event.at);
+    if (at > now || seen.has(at) || event.source === 'recovered' || count(event.added) === null) continue;
+    seen.add(at);
+    if (at > now - 3600000) recent += event.added;
+    const time = new Date(at);
+    const day = days.get(localDay(time));
+    if (!day) continue;
+    const h = time.getHours();
+    if (h >= hour) day.added += event.added;
+    if (event.status !== 'complete') continue;
+    if (h < 12) day.morning = true;
+    if (h >= Math.max(12, hour)) day.later = true;
+  }
+  const observed = [...days.values()].filter(day => day.morning && day.later);
+  return observed.length < 2 ? null : Math.max(recent, ...observed.map(day => day.added));
 }
 
 async function previousRun(cacheDir) {

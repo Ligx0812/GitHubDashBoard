@@ -10,7 +10,7 @@ import { reviewCategoryBatch, summaryReserve, documentFor } from '../scripts/cat
 import { readCategoryHistory } from '../scripts/category-runs.mjs';
 import { cacheCategoryDocument } from '../scripts/category-documents.mjs';
 import { fillReadmeCategories, runReadmeBackfill } from '../scripts/backfill-readme-categories.mjs';
-import { localDay } from '../scripts/deepseek-summary.mjs';
+import { generateDeepSeekCategory, localDay, readDailyQuota } from '../scripts/deepseek-summary.mjs';
 import { projectId } from '../scripts/readme-service.mjs';
 
 const at = (hour, minute = 0) => new Date(2026, 11, 27, hour, minute).getTime();
@@ -73,6 +73,41 @@ test('每天重置后先留给摘要，按时间释放，最后一段仍保护�
     { isCurrent: () => false }, { day: '2026-12-28' }]) await run({ ...patch, generate });
   assert.equal(requests, 0);
   assert.deepEqual(await readCategoryHistory(root), []);
+});
+
+test('动态预留受放量速度和最低预留约束，入榜高峰增加保护，23:45 只保留真实缺口', () => {
+  assert.equal(summaryReserve(at(0), 0, 0), 100);
+  assert.equal(summaryReserve(at(6), 0, 0), 63);
+  assert.equal(summaryReserve(at(12), 4, 3), 29);
+  assert.equal(summaryReserve(at(18), 4, 0), 17);
+  assert.equal(summaryReserve(at(18), 4, 38), 42);
+  assert.equal(summaryReserve(at(18), 4, 200), 100);
+  assert.equal(summaryReserve(at(18), 4, null), 29);
+  assert.equal(summaryReserve(at(23, 44), 4, 38), 42);
+  assert.equal(summaryReserve(at(23, 45), 4, 38), 4);
+  assert.equal(summaryReserve(at(23, 45), null, 0), 100);
+});
+
+test('稳定低新增时提前复核，实际扣费仍为重点缺口和后续入榜留出名额', async t => {
+  const { args, run } = fixture(t, 8);
+  const dir = join(args.cacheDir, 'deepseek-quota', args.day);
+  mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < 65; i++) writeFileSync(join(dir, 'slot-' + i), 'onDemand');
+  const options = {
+    now: () => at(12), focusMissing: () => 6,
+    generate: input => generateDeepSeekCategory({ ...input, fetchImpl: async () => {
+      const content = JSON.stringify({ category: 'gaming', confidence: 0.95, evidence: prose });
+      return Response.json({ choices: [{ message: { content } }] });
+    } }),
+  };
+  assert.equal(await run(options), undefined, '无历史时维持原预留');
+  const rows = [25, 26].flatMap(day => [9, 15].map(hour => ({
+    at: new Date(2026, 11, day, hour).toISOString(), status: 'complete', generated: 0, added: 1,
+  })));
+  writeFileSync(join(args.cacheDir, 'backfill.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'));
+  assert.equal((await run(options)).classified, 4);
+  assert.equal((await readDailyQuota(args.cacheDir, args.day)).remaining, 31);
+  assert.equal(await run(options), undefined, '再次调度不挤占预留');
 });
 
 test('只复核有效且规则依据不足的工程，低置信度留空，推送后复用相同 README 的结果', async t => {

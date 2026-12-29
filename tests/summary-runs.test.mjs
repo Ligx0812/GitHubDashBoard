@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readBackfillHistory, readLastBackfill, saveBackfillRun } from '../scripts/summary-runs.mjs';
+import { readBackfillHistory, readLastBackfill, readSummaryDemand, saveBackfillRun } from '../scripts/summary-runs.mjs';
 
 const repo = (name, createdAt = '2026-12-01') => ({ fullName: 'demo/' + name, createdAt });
 const event = n => ({ day: '2026-12-27', publishedAt: `2026-12-27T0${n}:00:00Z`,
@@ -41,6 +41,33 @@ test('旧日志仅暴露可确定的统计。忽略启动与残缺行，兼容�
   assert.deepEqual(await readLastBackfill(dir), { at: legacy.at, status: 'complete', added: null, generated: 3, failed: null });
   assert.equal((await saveBackfillRun(dir, [repo('a')], { ...event(2), at: event(3).at })).added, 0);
   assert.equal((await saveBackfillRun(dir, [repo('b')], event(4))).added, 1);
+});
+
+test('预留按本地时间取近三天同期新增峰值，忽略补录、重复和无法核实的记录', async t => {
+  const dir = await fixture(t);
+  const now = new Date(2026, 11, 27, 12, 30).getTime();
+  const entry = (day, hour, added) => ({ at: new Date(2026, 11, day, hour).toISOString(),
+    status: 'complete', generated: 0, added });
+  const log = join(dir, 'backfill.jsonl');
+  const write = rows => writeFile(log, rows.map(row => JSON.stringify(row)).join('\n') + '\n{"unfinished"');
+  assert.equal(await readSummaryDemand(dir, now), null);
+  const rows = [
+    entry(23, 8, 0), entry(23, 17, 80), // 已超出三天。
+    entry(24, 8, 1), entry(24, 18, null), // 旧记录没有新增数。
+    entry(25, 9, 60), entry(25, 12, 7), entry(25, 19, 5),
+    { ...entry(25, 15, 90), source: 'recovered' }, entry(27, 13, 70),
+  ];
+  await write(rows);
+  assert.equal(await readSummaryDemand(dir, now), null, '仅一天有上、下午观测');
+  rows.push(entry(26, 8, 0), entry(26, 15, 11));
+  await write(rows);
+  assert.equal(await readSummaryDemand(dir, now), 12);
+  assert.equal(await readSummaryDemand(dir, new Date(2026, 11, 27, 18).getTime()), null,
+    '当天较早的零新增不能代替缺失的晚间观测');
+  const latest = entry(27, 12, 18);
+  await write([...rows, latest]);
+  await writeFile(join(dir, 'backfill-state.json'), JSON.stringify(latest));
+  assert.equal(await readSummaryDemand(dir, now), 18, '近一小时突增，状态与日志只算一次');
 });
 
 test('历史合并快照与日志，倒序去重并在截取最近十轮前筛选，补录不覆盖首页结果', async t => {

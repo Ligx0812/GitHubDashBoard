@@ -11,21 +11,25 @@ import { cacheCategoryDocument, readCategoryDocument } from './category-document
 import { createReadmeReader, failureReason, withCategorySnapshot } from './backfill-readme-categories.mjs';
 import { createCategoryRecorder } from './category-runs.mjs';
 import { projectId } from './readme-service.mjs';
+import { readSummaryDemand } from './summary-runs.mjs';
 
 const categories = new Set(CATEGORY_META.map(c => c.id));
 const iso = ms => new Date(ms).toISOString();
 const minute = 60000;
 const lastWindow = 23 * 60 + 45;
 
-// Limit the combined spend at which reviews can start. Only summaries can
-// draw on future hours. Reserve every current focus gap even in the last window.
-export function summaryReserve(time, missing) {
+// 始终保留四板块实际缺口，23:45 起仅释放预估的后续需求。
+export function summaryReserve(time, missing, demand = null) {
   if (!Number.isSafeInteger(missing) || missing < 0) return DAY_LIMIT;
   const date = new Date(time);
-  // Group newly available slots by hour so we don't rebuild a large directory
-  // for each individual slot. Let the last 15 minutes use the day's surplus.
-  const elapsed = date.getHours() === 23 && date.getMinutes() >= 45 ? lastWindow : date.getHours() * 60;
-  return Math.min(DAY_LIMIT, missing + DAY_LIMIT - Math.floor(DAY_LIMIT * elapsed / lastWindow));
+  const elapsed = date.getHours() * 60;
+  if (elapsed + date.getMinutes() >= lastWindow) return Math.min(DAY_LIMIT, missing);
+  const released = Math.floor(DAY_LIMIT * elapsed / lastWindow);
+  const scheduled = DAY_LIMIT - released;
+  // 历史不足沿用原整点进度。低新增时最多加快一半，同时保留原预留的至少一半。
+  const floor = Math.max(DAY_LIMIT - Math.floor(released * 1.5), Math.ceil(scheduled / 2));
+  const future = Number.isSafeInteger(demand) && demand >= 0 ? Math.max(floor, demand) : scheduled;
+  return Math.min(DAY_LIMIT, missing + future);
 }
 
 function eligible(project, now) {
@@ -105,8 +109,10 @@ export async function reviewCategoryBatch({
   const today = () => day === localDay(new Date(now()));
   if (!today() || !directory?.projects?.some(p => p.categoryReviewPending)) return;
   const quota = await readDailyQuota(cacheDir, day);
-  if (quota.remaining <= summaryReserve(start, 0) || !await isCurrent()) return;
-  const reserveSlots = summaryReserve(start, await focusMissing());
+  if (quota.remaining <= summaryReserve(start, 0, 0) || !await isCurrent()) return;
+  const demand = await readSummaryDemand(cacheDir, start).catch(() => null);
+  if (quota.remaining <= summaryReserve(start, 0, demand)) return;
+  const reserveSlots = summaryReserve(start, await focusMissing(), demand);
   if (quota.remaining <= reserveSlots) return;
   const queue = directory.projects.filter(p => eligible(p, start)).sort((a, b) => b.stars - a.stars);
   const folder = join(cacheDir, 'category-results');
