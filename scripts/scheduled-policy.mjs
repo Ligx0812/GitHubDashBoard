@@ -1,4 +1,4 @@
-import { HISTORY_TIMES, hasRetryThisWindow } from './recovery-policy.mjs';
+import { HISTORY_TIMES, hasRetryThisWindow, metadataPending } from './recovery-policy.mjs';
 export const CORE_RESERVE = 100;
 export const ROUND_BUDGET = 4600;
 
@@ -33,11 +33,13 @@ export function planCapacity(state, { budget = ROUND_BUDGET, now = Date.now(), h
   const windowsRemaining = currentMinute < minutes[0] ? minutes.length : 1 + futureWindows;
   const remainingCapacity = currentMinute < minutes[0] ? capacity : effectiveBudget + futureWindows * maintenanceBudget;
   // "今天能不能收齐"：两个轴的剩余工作一起跟剩余窗口容量比较，而不是只看历史缺口。
-  const remainingWork = retryablePending + (state.metadata?.pending || 0);
+  const pendingMetadata = state.metadata?.retryablePending ?? metadataPending(state);
+  const remainingWork = retryablePending + pendingMetadata;
   const canFinishToday = !state.staleWindow && remainingWork <= remainingCapacity;
   // 本窗口先扣掉历史与元数据缺口，剩余请求才可用于发现新工程。
   const idleQuota = effectiveBudget;
-  const maintenanceNeed = Math.min(idleQuota, (state.pending || 0) + (state.metadata?.pending || 0));
+  // 凌晨每轮最多处理 3000 个工程，超出部分交给下一轮，空闲请求可用于常规发现。
+  const maintenanceNeed = Math.min(idleQuota, (state.pending || 0) + Math.min(3000, pendingMetadata));
   const headroom = Math.max(0, idleQuota - maintenanceNeed);
   // 个别接口延迟不能永久冻结候选发现；超过1%缺口或日界未齐时仍先消化积压。
   const toleratedPending = Math.floor(required * 0.01);

@@ -17,7 +17,7 @@ const skip = sqliteAvailable ? false : 'node:sqlite 需要 Node 22.13+';
 // 用假 fetch 注入，不发真实网络请求。
 const COPIED_SCRIPTS = ['sync-github-data.mjs', 'manifest.mjs'];
 const COPIED_DATA = ['github-data.js', 'classification.js', 'star-activity.js', 'history.js', 'repository-state.js', 'push-activity.js',
-  'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js', 'pulse-store.mjs'];
+  'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js', 'collection-coverage.js', 'pulse-store.mjs'];
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'pulse-db-primary-'));

@@ -23,7 +23,7 @@ test('新完整统计日即使缓存不足两小时也会补齐，随后同日�
   assert.equal(first.requests, 1);
   assert.equal(first.after.cutoff, '2026-11-02T00:00:00.000Z');
   assert.equal(first.after.pending, 0);
-  const second = await fillStarHistory(rows, first.activity, options);
+  const second = await fillStarHistory(rows, first.activity, { ...options, save: () => assert.fail('空轮不重复写入历史') });
   assert.equal(second.requests, 0);
   assert.equal(calls, 1);
 });
@@ -83,7 +83,7 @@ test('元数据阶段撞上全局限额后，本轮不再发历史请求并记�
   assert.ok(Date.parse(result.blockedUntil) > now);
 });
 
-test('所有工程每日都需增星历史，元数据只要求新建、活跃和历史未知的工程', () => {
+test('所有工程每日都需增星历史，新建、活跃和历史未知的工程优先', () => {
   const now = Date.parse('2026-11-02T00:00:00Z');
   const base = { activityWindowEnd: '2026-11-02T00:00:00.000Z', monthAdded: 1, weekAdded: 0, prevWeekAdded: 0 };
   const rows = [
@@ -95,6 +95,41 @@ test('所有工程每日都需增星历史，元数据只要求新建、活跃�
   const { daily, priority } = historyTiers(rows, now);
   assert.deepEqual(daily, rows);
   assert.deepEqual(priority.map(p => p.fullName).sort(), ['a/hot', 'a/new', 'a/unknown']);
+});
+
+test('两类在榜业务工程都优先且跨板块去重，停止维护的工程仍在普通队列', () => {
+  const rows = projects(4);
+  for (const p of rows) p.pushedAt = new Date(NOW - DAY).toISOString();
+  rows[0].description = '直播中控';
+  rows[1].description = '零售门店的库存管理和收银';
+  rows[2].description = '直播电商，直播带货';
+  rows[2].topics = ['ecommerce'];
+  rows[3].description = '直播电商，直播带货';
+  rows[3].pushedAt = '2024-01-01T00:00:00Z';
+  for (const p of rows) p.fetchedAt = '2026-10-28T00:00:00Z';
+  const activity = cache(Object.fromEntries(rows.map(p => [p.fullName, behind(0)])));
+  const state = inspectHistoryState({ projects: rows }, activity, NOW);
+  assert.equal(state.priorityRequired, 3);
+  assert.deepEqual(state.metadataPendingRepositories.map(p => p.fullName).sort(), rows.slice(0, 3).map(p => p.fullName));
+  assert.deepEqual(state.extraMetadataPendingRepositories, ['test/repo-3']);
+  assert.equal(state.metadata.totalPending, 4);
+});
+
+test('全目录基础信息在北京零点重算，08:00 切换历史统计日不抹掉凌晨更新', () => {
+  const rows = projects(3);
+  const midnight = Date.parse('2026-11-02T00:00:00+08:00');
+  rows[0].fetchedAt = new Date(midnight - 1).toISOString();
+  rows[1].fetchedAt = new Date(midnight).toISOString();
+  rows[2].fetchedAt = new Date(midnight - 100).toISOString();
+  rows[2].nextRetryAt = new Date(NOW + DAY).toISOString();
+  const activity = cache(Object.fromEntries(rows.map(p => [p.fullName, behind(1)])));
+  for (const time of [midnight, NOW]) {
+    const { metadata } = inspectHistoryState({ projects: rows }, activity, time);
+    assert.equal(Date.parse(metadata.cutoff), midnight);
+    assert.equal(metadata.total, 3);
+    assert.equal(metadata.totalPending, 2);
+    assert.equal(metadata.retryablePending, 1);
+  }
 });
 
 function behind(days, added = 1) {

@@ -88,6 +88,56 @@ test('补偿先复核缺口身份，确认404可解决缺口；不靠删除有�
   assert.equal(result.recovery.complete, true);
 });
 
+test('晚间守护把普通工程计入验收，先更新重点再补普通，已完成的工程不重刷', async () => {
+  const now = Date.parse('2026-11-10T09:00:00Z');
+  let current = { ...pending, pending: 0, pendingRepositories: [],
+    metadata: { pending: 0, totalPending: 2, retryablePending: 2 },
+    extraMetadataPendingRepositories: ['owner/old', 'owner/older'] };
+  assert.equal(planRecovery(current, { now }).due, true);
+  current.metadata.pending = 1;
+  current.metadata.totalPending = 3;
+  current.metadata.retryablePending = 3;
+  current.metadataPendingRepositories = [{ fullName: 'owner/priority' }];
+  const result = await runScheduledSync({ profile: 'recovery', now: () => now, inspect: async () => current,
+    budget: 3, report: () => {}, fill: async () => assert.fail('预算已用完'),
+    collect: async options => {
+      assert.deepEqual(options.metadataNames, ['owner/priority', 'owner/old', 'owner/older']);
+      assert.deepEqual(options.priorityMetadataNames, ['owner/priority']);
+      assert.equal(options.discover, false);
+      current = { ...current, metadata: { pending: 0, totalPending: 0, retryablePending: 0 } };
+      return { requests: 3, exitCode: 0 };
+    } });
+  assert.equal(result.recovery.metadataComplete, true);
+  assert.equal(result.recovery.discoveryPlanned, true);
+  assert.equal(result.recovery.due, false);
+});
+
+test('晚间空闲发现遵守主任务、两小时间隔、上游退避和午夜前保护', () => {
+  const empty = { ...pending, pending: 0, pendingRepositories: [],
+    metadata: { pending: 0, totalPending: 0, retryablePending: 0 } };
+  const clock = t => Date.parse('2026-11-10T' + t + ':00+08:00');
+  const due = (time, extra = {}) => planRecovery({ ...empty, ...extra }, { now: clock(time) });
+  assert.equal(due('16:15').due, false);
+  assert.equal(due('16:45').due, true);
+  assert.equal(due('16:45').complete, true);
+  const previous = { lastDaytimeDiscoveryAt: new Date(clock('16:45')).toISOString() };
+  assert.equal(due('18:30', previous).due, false);
+  assert.equal(due('18:45', previous).due, true);
+  assert.equal(due('18:45', { retryAfter: new Date(clock('19:05')).toISOString() }).due, false);
+  assert.equal(due('23:15').nextRunAt, null);
+  assert.equal(due('16:45', { quota: { remaining: 100, resetAt: new Date(clock('17:15')).toISOString() } }).due, false);
+});
+
+test('北京零点刚产生的全目录目标不沿用上一个增星统计日的逾期状态', () => {
+  const now = Date.parse('2026-11-11T00:10:00+08:00');
+  const state = { ...pending, pending: 0, pendingRepositories: [],
+    metadata: { pending: 2, totalPending: 10, cutoff: '2026-11-10T16:00:00Z' } };
+  const plan = planRecovery(state, { now });
+  assert.equal(plan.overdue, false);
+  assert.equal(plan.due, false);
+  assert.equal(plan.remainingWork, 10);
+});
+
 test('跨统计日保留昨日未完成记录，不能用新日成功抹掉漏采', async t => {
   const root = await mkdtemp(join(tmpdir(), 'pulse-daily-state-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -97,6 +147,21 @@ test('跨统计日保留昨日未完成记录，不能用新日成功抹掉漏�
   const old = JSON.parse(await readFile(join(root, 'daily-state/2026-11-10.json'), 'utf8'));
   assert.equal(old.status, 'missed'); assert.equal(old.complete, false);
   assert.equal(JSON.parse(await readFile(join(root, 'daily-state.json'), 'utf8')).complete, true);
+});
+
+test('基础信息在零点归档，凌晨产生的新缺口不会把前一天的完成状态覆盖为漏采', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pulse-midnight-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const previous = { target: pending.cutoff, historyComplete: true, pending: 0, complete: true,
+    metadata: { cutoff: '2026-11-09T16:00:00Z', totalPending: 0 }, metadataComplete: true };
+  const early = { ...previous, metadata: { cutoff: '2026-11-10T16:00:00Z', totalPending: 100 }, metadataComplete: false, complete: false };
+  await saveDailyState(root, previous);
+  await saveDailyState(root, early, previous);
+  assert.equal(JSON.parse(await readFile(join(root, 'daily-state.json'), 'utf8')).metadata.totalPending, 100);
+  await saveDailyState(root, { ...early, target: '2026-11-11T00:00:00.000Z' }, early);
+  const old = JSON.parse(await readFile(join(root, 'daily-state/2026-11-10.json'), 'utf8'));
+  assert.equal(old.status, 'complete');
+  assert.equal(old.metadata.totalPending, 0);
 });
 
 test('日界由接口锚点决定：非零点的完整窗口同样能判定完成，落后一个周期则不放行', () => {

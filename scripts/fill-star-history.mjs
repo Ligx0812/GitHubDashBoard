@@ -5,42 +5,28 @@ import { assembleSnapshot, growthWindowEnd } from '../src/data/github-data.js';
 import { emptyStarActivity, refreshStarActivity } from '../src/data/star-activity.js';
 import { acquireSyncLock, releaseSyncLock, atomicWriteJson, openPrimaryStore, resolveToken, writeDataManifest } from './sync-github-data.mjs';
 import { isExcludedRepository } from '../src/data/repository-exclusions.js';
+import { metadataCoverage } from '../src/data/collection-coverage.js';
+export { historyTiers } from '../src/data/collection-coverage.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DAY = 86400000;
-// 每日增星历史覆盖全部可用工程。榜单重点集合仍优先补历史，且只有这部分需每日核验元数据。
-const DAILY_ADDED_FLOOR = 100;
-const NEW_COHORT_DAYS = 30;
-
-export function historyTiers(available, now = Date.now()) {
-  const fresh = project => project.createdAt && now - Date.parse(project.createdAt) <= NEW_COHORT_DAYS * DAY;
-  const active = project => (project.weekAdded !== null && project.weekAdded >= DAILY_ADDED_FLOOR)
-    || (project.prevWeekAdded !== null && project.prevWeekAdded >= DAILY_ADDED_FLOOR);
-  const unknown = project => project.activityWindowEnd === null || project.weekAdded === null;
-  const priority = available.filter(project => fresh(project) || active(project) || unknown(project));
-  return { daily: available, priority };
-}
 
 export function historyCoverage(projects, activity, now = Date.now()) {
   const snapshot = assembleSnapshot(projects, { now, starActivity: activity });
   const cutoff = growthWindowEnd(snapshot);
   const staleWindow = !cutoff || now - Date.parse(cutoff) >= DAY;
   const available = snapshot.projects.filter(p => p.availability === 'available' && !isExcludedRepository(p));
-  const { daily, priority } = historyTiers(available, now);
+  const { metrics: metadata, prioritySet, priorityPending: metadataPending, pending: allMetadataPending } = metadataCoverage(available, now);
   const behind = project => staleWindow || project.activityWindowEnd !== cutoff || project.weekAdded === null || project.monthAdded === null;
-  const priorityPending = priority.filter(behind);
-  const prioritySet = new Set(priority);
-  const tail = daily.filter(p => behind(p) && !prioritySet.has(p))
+  const priorityPending = [...prioritySet].filter(behind);
+  const tail = available.filter(p => behind(p) && !prioritySet.has(p))
     .sort((a, b) => a.activityWindowEnd.localeCompare(b.activityWindowEnd));
   const pending = [...priorityPending, ...tail];
   const cooldownPending = pending.filter(p => Date.parse(starCooldown(snapshot.starActivity, p.fullName)) > now).length;
-  const metadataCutoff = Math.floor(now / DAY) * DAY - 8 * 3600000;
-  const metadataPending = priority.filter(p => Date.parse(p.fetchedAt) < metadataCutoff || !p.fetchedAt || !p.createdAt);
-  return { projects: available, daily, pending, priorityPending, tail, metadataPending,
+  return { projects: available, daily: available, pending, priorityPending, tail, metadataPending, allMetadataPending,
     registered: snapshot.projects, prioritySet, activity: snapshot.starActivity, report: {
-    cutoff, staleWindow, available: available.length, required: daily.length, priorityRequired: priority.length, rotating: 0, pending: pending.length,
-    metadata: { cutoff: new Date(metadataCutoff).toISOString(), available: priority.length,
-      total: available.length, eligible: priority.length - metadataPending.length, pending: metadataPending.length },
+    cutoff, staleWindow, available: available.length, required: available.length, priorityRequired: prioritySet.size, rotating: 0, pending: pending.length,
+    metadata,
     cooldownPending, retryablePending: pending.length - cooldownPending,
     weekEligible: snapshot.surgeBoards[0].coverage.eligible,
     monthEligible: snapshot.surgeBoards[1].coverage.eligible,
@@ -66,18 +52,25 @@ export function inspectHistoryState(saved, activity, now = Date.now()) {
   const coverage = historyCoverage(saved.projects, activity, now);
   const state = coverage.report;
   // 只在内存中提供已登记工程的候补名单。无采样时间的旧候选可复核，但不计入覆盖率。
-  const metadataCutoff = Date.parse(state.metadata.cutoff);
-  const extraMetadataPendingRepositories = coverage.registered
-    .filter(p => !coverage.prioritySet.has(p) && (p.availability === 'available' || (p.availability === 'unverified' && !p.fetchedAt)))
-    .filter(p => (!p.fetchedAt || Date.parse(p.fetchedAt) < metadataCutoff) && !(Date.parse(p.nextRetryAt) > now))
-    .filter(p => !(Date.parse(starCooldown(coverage.activity, p.fullName)) > now))
-    .sort((a, b) => (Date.parse(a.fetchedAt) || 0) - (Date.parse(b.fetchedAt) || 0) || a.fullName.localeCompare(b.fullName))
+  const ordinary = coverage.allMetadataPending.filter(p => !coverage.prioritySet.has(p));
+  const deferredMetadata = [];
+  const candidates = ordinary.concat(coverage.registered.filter(p => p.availability === 'unverified' && !p.fetchedAt));
+  const extraMetadataPendingRepositories = candidates.filter(p => {
+    const retry = Math.max(Date.parse(p.nextRetryAt) || 0, Date.parse(starCooldown(coverage.activity, p.fullName)) || 0);
+    if (retry <= now) return true;
+    if (p.availability === 'available') deferredMetadata.push({ fullName: p.fullName, retryAt: new Date(retry).toISOString() });
+    return false;
+  }).sort((a, b) => (Date.parse(a.fetchedAt) || 0) - (Date.parse(b.fetchedAt) || 0) || a.fullName.localeCompare(b.fullName))
     .map(p => p.fullName);
+  state.metadata.retryablePending = state.metadata.totalPending - deferredMetadata.length
+    - coverage.metadataPending.filter(p => Date.parse(p.nextRetryAt) > now).length;
   const rates = [activity.status?.rateLimit, saved.rateLimits?.core]
     .filter(q => q && Number.isSafeInteger(q.remaining) && Date.parse(q.resetAt) > now)
     .sort((a, b) => a.remaining - b.remaining);
   const retryAfter = [activity.status?.retryAfter, saved.sync?.retryAfter].filter(x => Number.isFinite(Date.parse(x))).sort().at(-1) || null;
-  return { ...state, quota: rates[0] || null, retryAfter, extraMetadataPendingRepositories,
+  return { ...state, quota: rates[0] || null, retryAfter, extraMetadataPendingRepositories, deferredMetadata,
+    lastDaytimeDiscoveryAt: saved.coverage?.daytimeDiscovery?.attemptedAt || null,
+    searchRetryAt: saved.rateLimits?.search?.remaining <= 5 ? saved.rateLimits.search.resetAt : null,
     queuedCandidates: saved.discoveryQueue?.length || 0,
     // 这里必须保留完整缺口清单：补偿选仓库、冷却判定与守护去重都用它做决策，截断会削掉恢复吞吐。
     // 落盘时的抽样发生在 recovery-policy 的计划输出（CANDIDATE_SAMPLE），不要在读取侧裁剪。
@@ -135,7 +128,7 @@ export async function fillStarHistory(projects, activity = emptyStarActivity(), 
       failures += next.status.failures;
     }
     // 各批次持久化；限额、失败与不完整历史也保留已成功数据及冷却状态。
-    await save(activity);
+    if (count) await save(activity);
     state = historyCoverage(projects, activity, now());
     await onProgress({ requests, updated, failures, ...state.report, at: new Date(now()).toISOString(),
       quota: activity.status?.rateLimit || null, retryAfter: activity.status?.retryAfter || null });
@@ -148,7 +141,6 @@ export async function fillStarHistory(projects, activity = emptyStarActivity(), 
       break;
     }
   }
-  await save(activity);
   return { activity, requests, updated, failures, reason, before, after: state.report };
 }
 
@@ -164,10 +156,12 @@ export async function fillHistoryFiles(options = {}) {
   // 启用 SQLite 主存储时，补齐过程的每批官方历史也写进数据库，避免随后同一轮
   // 采集从数据库读到旧的历史并覆盖掉刚补齐的 JSON 进度。
   const primary = await openPrimaryStore({ root: ROOT });
+  let changed = false;
   try {
     return await fillStarHistory(saved.projects, activity, { token: resolveToken(), ...options,
       save: async cache => {
         await atomicWriteJson(join(ROOT, 'src/data/star-activity.json'), cache);
+        changed = true;
         primary?.saveActivity(cache);
       },
     });
@@ -175,7 +169,7 @@ export async function fillHistoryFiles(options = {}) {
     primary?.close();
     // 补历史也会改写 star-activity.json；同步刷新数据清单，避免发布/恢复时
     // 把刚补齐的有效进度判成清单不一致。
-    await writeDataManifest({ root: ROOT });
+    if (changed) await writeDataManifest({ root: ROOT });
   }
 }
 

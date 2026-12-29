@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fillHistoryFiles, inspectHistoryFiles } from './fill-star-history.mjs';
 import { planCapacity, coverageCompletion, CORE_RESERVE, ROUND_BUDGET } from './scheduled-policy.mjs';
-import { planRecovery, REGULAR_TIMES } from './recovery-policy.mjs';
+import { daytimeDiscoveryAt, metadataPending, planRecovery, REGULAR_TIMES } from './recovery-policy.mjs';
 import { acquireSyncLock, releaseSyncLock, runSync, parseArguments, atomicWriteJson, resolveToken } from './sync-github-data.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -102,16 +102,17 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
   };
   let initial;
   if (profile === 'recovery') {
-    // 补偿仅复核缺口工程的可用性，不扩样、不翻译、不重刷已完整历史。
+    // 先复核历史异常及重点工程，再用剩余预算核验当日尚未更新的普通工程。
     const historyNames = (initialState.pendingRepositories || []).filter(p => p.verifyMetadata).map(p => p.fullName);
-    const names = [...new Set([...historyNames, ...retryableMetadataTargets(initialState)])];
+    const priorityMetadataNames = [...new Set([...historyNames, ...retryableMetadataTargets(initialState)])];
+    const names = [...new Set([...priorityMetadataNames, ...(initialState.extraMetadataPendingRepositories || [])])];
     const metadataBudget = Math.max(0, remaining - capacity.retryablePending);
     if (names.length && metadataBudget > 0 && now() < deadlineAt && !(blockedUntil > now())) {
       const collectDeadline = initialState.pending > 0 ? metadataDeadline(initialState.pending) : deadlineAt;
       const result = await collect({ ...parseArguments([]), discover: false, harvest: false,
-        managedHistory: true, checkpoint: true, metadataNames: names, maxNewRepositories: 0, coreReserve: CORE_RESERVE,
+        managedHistory: true, checkpoint: true, metadataNames: names, priorityMetadataNames, maxNewRepositories: 0, coreReserve: CORE_RESERVE,
         maxRuntimeMs: Math.max(0, collectDeadline - now()),
-        limit: Math.min(metadataBudget, names.length), budget: metadataBudget, translate: false, translateLimit: 0, deadlineAt: collectDeadline });
+        limit: Math.min(3000, metadataBudget, names.length), budget: metadataBudget, translate: false, translateLimit: 0, deadlineAt: collectDeadline });
       if (result.requests > metadataBudget) throw new Error('补偿元数据超出共享预算');
       remaining -= result.requests;
       noteBackoff(result.retryAfter);
@@ -135,7 +136,7 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
     const reservedRequests = Math.min(Math.max(0, remaining - 1), admission.retryablePending + (canDiscover ? admission.discoveryLimit : 0));
     const collectDeadline = canDiscover || initialState.pending > 0 ? metadataDeadline(canDiscover ? admission.discoveryLimit : initialState.pending) : deadlineAt;
     // 增星历史补齐后，剩余窗口可用于尚未刷新的元数据。热榜阶段不重复刷新已采样工程。
-    const targeted = profile === 'hot' && Array.isArray(admissionState.extraMetadataPendingRepositories);
+    const targeted = Array.isArray(admissionState.extraMetadataPendingRepositories);
     const expand = targeted && !admission.retryablePending;
     const priorityTargets = retryableMetadataTargets(admissionState);
     // 两组共用同一次采集的额度、截止时间和限流状态；采集器排序时也要保留重点优先级。
@@ -143,14 +144,14 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
     const options = { ...parseArguments([]), limit: profile === 'full' || expand ? 3000 : 300,
       discover: canDiscover, discoveryPages: 2, maxNewRepositories: canDiscover ? admission.discoveryLimit : 0,
       discoveryPriority: admission.recentDiscoveryNeeded ? 'recent' : null,
-      metadataNames: metadataTargets.length ? metadataTargets : null,
+      metadataNames: targeted || metadataTargets.length ? metadataTargets : null,
       priorityMetadataNames: expand ? priorityTargets : [],
-      budget: Math.min(remaining - reservedRequests, expand ? 3000 : metadataCap), coreReserve: CORE_RESERVE,
+      budget: Math.min(remaining - reservedRequests, expand && profile === 'hot' ? 3000 : metadataCap), coreReserve: CORE_RESERVE,
       translateLimit: profile === 'full' ? translateLimit : 0, harvest: canDiscover && harvest,
-      deadlineAt: collectDeadline, managedHistory: true,
+      deadlineAt: collectDeadline, managedHistory: true, checkpoint: true,
     };
     report(JSON.stringify({ stage: 'discovery-policy', enabled: canDiscover, maxNewRepositories: options.maxNewRepositories, reason: admission.discoveryReason }));
-    const result = targeted && !metadataTargets.length
+    const result = targeted && !metadataTargets.length && !canDiscover
       ? { requests: 0, result: 'no-pending-metadata', exitCode: 0 } : await collect(options);
     if (result.requests > options.budget) throw new Error('元数据采集超出共享预算');
     remaining -= result.requests;
@@ -161,7 +162,24 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
     report(JSON.stringify(phases.at(-1)));
     await backfill('history-after');
   }
-  const finalState = await inspect();
+  let finalState = await inspect();
+  // 当日已有工程优先。仅在有余量且能为新增工程补历史时做一次公开搜索。
+  const discoveryAt = daytimeDiscoveryAt(finalState, now());
+  if (profile !== 'full' && !rateLimited && !exitCode && discoveryAt !== null && discoveryAt <= now()
+      && maxNewPerRound > 0 && remaining >= 2 && deadlineAt - now() >= 120000) {
+    const limit = Math.min(50, maxNewPerRound, remaining - 1);
+    const found = await collect({ ...parseArguments([]), discover: true, discoveryPages: 1, discoveryPriority: 'today',
+      harvest: false, managedHistory: true, metadataNames: [], translate: false, translateLimit: 0,
+      limit: 0, maxNewRepositories: limit, budget: 1, coreReserve: CORE_RESERVE, deadlineAt: deadlineAt - 60000 });
+    if (found.requests > 1) throw new Error('日间发现超出搜索预算');
+    remaining -= found.requests;
+    noteBackoff(found.retryAfter);
+    exitCode = found.exitCode || 0;
+    phases.push({ stage: 'daytime-discovery', ...found });
+    report(JSON.stringify(phases.at(-1)));
+    if (!rateLimited && found.admitted > 0) await backfill('history-after');
+    finalState = await inspect();
+  }
   const completion = coverageCompletion(finalState, now());
   const capacityAfter = planCapacity(finalState, { budget, now: now(), historyTimes, maxNewPerRound,
     roundRemaining: rateLimited ? 0 : remaining });
@@ -190,11 +208,17 @@ export async function runScheduledSync({ profile = 'hot', budget = ROUND_BUDGET,
 
 export async function saveDailyState(directory, state, previous = null) {
   await mkdir(join(directory, 'daily-state'), { recursive: true });
-  if (previous?.target && previous.target !== state.target && !previous.complete) {
-    atomicWriteJson(join(directory, 'daily-state', previous.target.slice(0, 10) + '.json'), {
-      ...previous, status: 'missed', closedAt: state.checkedAt, nextRunAt: null, reason: 'window-rolled-over-incomplete' });
+  const path = row => join(directory, 'daily-state', row.target.slice(0, 10) + '.json');
+  // 午夜先切换基础信息，08:00 再切换增星。凌晨的实时进度不能覆盖昨天已封存的基础信息。
+  const rolled = row => Date.parse(row.metadata?.cutoff) > Date.parse(row.target);
+  if (previous?.target && previous.target !== state.target) {
+    const saved = rolled(previous) ? await readJsonFile(path(previous)) : null;
+    const old = saved && !rolled(saved) ? { ...previous, metadata: saved.metadata, metadataComplete: saved.metadataComplete,
+      complete: previous.historyComplete && saved.metadataComplete, remainingWork: previous.pending + metadataPending(saved) } : previous;
+    atomicWriteJson(path(old), { ...old, closedAt: state.checkedAt, nextRunAt: null, due: false, discoveryPlanned: false,
+      status: old.complete ? 'complete' : 'missed', reason: old.complete ? 'current-window-complete' : 'window-rolled-over-incomplete' });
   }
-  atomicWriteJson(join(directory, 'daily-state', state.target.slice(0, 10) + '.json'), state);
+  if (!rolled(state)) atomicWriteJson(path(state), state);
   atomicWriteJson(join(directory, 'daily-state.json'), state);
 }
 
@@ -217,7 +241,7 @@ async function watchIsDue(directory, options) {
     await saveDailyState(directory, recovery, latest || daily);
   }
   const event = { at: new Date().toISOString(), stage: 'coverage-watch', target: recovery.target, status: recovery.status,
-    historyPending: recovery.pending, metadataPending: recovery.metadata?.pending || 0,
+    historyPending: recovery.pending, metadataPending: metadataPending(recovery),
     attemptCount: recovery.attemptCount, nextRunAt: recovery.nextRunAt, reason: recovery.reason };
   await appendFile(join(directory, 'watchdog.jsonl'), JSON.stringify(event) + '\n');
   console.log(JSON.stringify(event));

@@ -14,10 +14,10 @@ function fixture(t) {
   writeFileSync(join(root, 'package.json'), '{"type":"module"}');
   for (const n of ['sync-github-data.mjs', 'sync-scheduled.mjs', 'fill-star-history.mjs', 'scheduled-policy.mjs', 'recovery-policy.mjs'])
     copyFileSync(new URL('../scripts/' + n, import.meta.url), join(root, 'scripts', n));
-  for (const n of ['github-data.js', 'classification.js', 'star-activity.js', 'history.js', 'repository-state.js', 'push-activity.js', 'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js'])
+  for (const n of ['github-data.js', 'classification.js', 'star-activity.js', 'history.js', 'repository-state.js', 'push-activity.js', 'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js', 'collection-coverage.js'])
     copyFileSync(new URL('../src/data/' + n, import.meta.url), join(root, 'src/data', n));
   const now = new Date().toISOString();
-  writeFileSync(join(root, 'src/data/github-snapshot.json'), JSON.stringify({ schemaVersion: 1, projects: [{
+  writeFileSync(join(root, 'src/data/github-snapshot.json'), JSON.stringify({ schemaVersion: 1, coverage: { daytimeDiscovery: { attemptedAt: now } }, projects: [{
     fullName: 'test/repo', githubId: 1, availability: 'available', stars: 1, fetchedAt: now, createdAt: now.slice(0, 4) + '-01-01T00:00:00Z',
   }] }));
   writeFileSync(join(root, 'src/data/star-history.json'), '{}');
@@ -32,13 +32,14 @@ function fixture(t) {
   }) };
 }
 
-test('真实守护入口在每日验收完整后零请求，不污染最近实际启动时间', t => {
+test('真实守护入口在每日验收完整且刚完成日间发现后零请求，不污染最近实际启动时间', t => {
   const { root, run } = fixture(t);
   const result = run(); assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(existsSync(join(root, 'network-used')), false);
   assert.equal(existsSync(join(root, '.scratch/scheduled-sync/last-start.json')), false);
   const daily = JSON.parse(readFileSync(join(root, '.scratch/scheduled-sync/daily-state.json'), 'utf8'));
-  assert.equal(daily.complete, true); assert.equal(daily.nextRunAt, null);
+  assert.equal(daily.complete, true); assert.equal(daily.due, false);
+  if (daily.nextRunAt) assert.ok(Date.parse(daily.nextRunAt) > Date.now());
   assert.equal(existsSync(join(root, 'src/data/.sync.lock')), false);
 });
 

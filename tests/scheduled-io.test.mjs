@@ -12,7 +12,7 @@ function fixture(t, expired) {
   mkdirSync(join(root, 'src/data'), { recursive: true });
   writeFileSync(join(root, 'package.json'), '{"type":"module"}');
   copyFileSync(new URL('../scripts/sync-github-data.mjs', import.meta.url), join(root, 'scripts/sync-github-data.mjs'));
-  for (const name of ['github-data.js', 'classification.js', 'star-activity.js', 'history.js', 'repository-state.js', 'push-activity.js', 'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js']) {
+  for (const name of ['github-data.js', 'classification.js', 'star-activity.js', 'history.js', 'repository-state.js', 'push-activity.js', 'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js', 'collection-coverage.js']) {
     copyFileSync(new URL('../src/data/' + name, import.meta.url), join(root, 'src/data', name));
   }
   const old = new Date(Date.now() - 86400000).toISOString();
@@ -80,7 +80,7 @@ test('同一小时内的实际入口重复启动不请求网络，满一小时�
   for (const name of ['sync-github-data.mjs', 'fill-star-history.mjs', 'sync-scheduled.mjs', 'scheduled-policy.mjs', 'recovery-policy.mjs']) {
     copyFileSync(new URL('../scripts/' + name, import.meta.url), join(root, 'scripts', name));
   }
-  for (const name of ['github-data.js', 'classification.js', 'star-activity.js', 'history.js', 'repository-state.js', 'push-activity.js', 'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js']) {
+  for (const name of ['github-data.js', 'classification.js', 'star-activity.js', 'history.js', 'repository-state.js', 'push-activity.js', 'repository-exclusions.js', 'business-verticals.js', 'business-seeds.js', 'collection-coverage.js']) {
     copyFileSync(new URL('../src/data/' + name, import.meta.url), join(root, 'src/data', name));
   }
   writeFileSync(join(root, 'src/data/github-snapshot.json'), JSON.stringify({ schemaVersion: 1, projects: [{
@@ -93,6 +93,8 @@ import {appendFileSync} from 'node:fs';
 globalThis.fetch=async url=>{
   appendFileSync('requests.txt','x');
   if (url.endsWith('/rate_limit')) return Response.json({resources:{core:{limit:5000,remaining:4900,reset:Math.ceil(Date.now()/1000)+3600}}});
+  // 白天补齐已有工程后可能多一次搜索，返回真实的空结果结构。
+  if (new URL(url).pathname === '/search/repositories') return Response.json({total_count:0,incomplete_results:false,items:[]});
   const date=new Date(); date.setUTCHours(0,0,0,0);date.setUTCDate(date.getUTCDate()-date.getUTCDay());
   const body=String(url).includes('/stargazers/history')?Array.from({length:6},(_,i)=>({week:(date.getTime()-i*7*86400000)/1000,total:7,days:Array(7).fill(1)})):
     {id:1,full_name:'test/repo',stargazers_count:12,private:false,created_at:'2024-01-01T00:00:00Z'};

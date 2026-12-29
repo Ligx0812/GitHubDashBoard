@@ -1,5 +1,6 @@
 // "当前完整统计日是否已覆盖"的唯一判据，与补历史共用同一实现。
 import { coversLatestWindow } from '../src/data/star-activity.js';
+import { metadataDayStart } from '../src/data/collection-coverage.js';
 
 const MINUTE = 60000;
 const DAY = 86400000;
@@ -7,6 +8,20 @@ const DAY = 86400000;
 const CANDIDATE_SAMPLE = 200;
 export const HISTORY_TIMES = ['08:05', '09:10', '10:15', '11:20', '12:25', '13:30', '14:35', '15:40'];
 export const REGULAR_TIMES = ['00:05', '01:10', '02:15', '03:20', '05:30', ...HISTORY_TIMES];
+
+export const metadataPending = state => state.metadata?.totalPending ?? state.metadata?.pending ?? 0;
+
+// 只有新版巡检明确核实全目录缺口后才允许额外搜索。避免无数据、旧版状态误开扩样。
+export function daytimeDiscoveryAt(state, now) {
+  if (!state.available || state.staleWindow || !coversLatestWindow(state.cutoff, now)
+      || (state.retryablePending ?? state.pending) !== 0 || hasRetryThisWindow(state, now)
+      || state.metadata?.retryablePending !== 0) return null;
+  const midnight = metadataDayStart(now);
+  if (now < midnight + 480 * MINUTE) return null;
+  const last = Date.parse(state.lastDaytimeDiscoveryAt);
+  const next = Math.max(now, Number.isFinite(last) ? last + 120 * MINUTE : 0, Date.parse(state.searchRetryAt) || 0);
+  return next < midnight + (23 * 60 + 1) * MINUTE ? next : null;
+}
 
 export function hasRetryThisWindow(state, now) {
   const end = (Math.floor(now / DAY) + 1) * DAY;
@@ -28,11 +43,12 @@ export function planRecovery(state, { now = Date.now(), previous = null, lastSta
   // 判定"当前统计日是否已完整覆盖"与补历史用的判据同源（coversLatestWindow）：
   // 日界由接口周时间戳锚定，不能假定 UTC 零点，否则非零点锚点会永远停在 overdue。
   const historyComplete = !state.staleWindow && retryablePending === 0 && !hasRetryThisWindow(state, now) && coversLatestWindow(state.cutoff, now);
-  const metadataComplete = !(state.metadata?.pending > 0);
+  const metadataComplete = metadataPending(state) === 0;
   const complete = historyComplete && metadataComplete;
-  const remainingWork = state.pending + (state.metadata?.pending || 0);
-  const previousWork = before ? before.pending + (before.metadata?.pending || 0) : sameDay ? previous.remainingWork : remainingWork;
-  const stalledAttempts = attempted ? remainingWork < previousWork ? 0 : (sameDay ? previous.stalledAttempts || 0 : 0) + 1
+  const discoveryAt = daytimeDiscoveryAt(state, now);
+  const remainingWork = state.pending + metadataPending(state);
+  const previousWork = before ? before.pending + metadataPending(before) : sameDay ? previous.remainingWork : remainingWork;
+  const stalledAttempts = complete ? 0 : attempted ? remainingWork < previousWork ? 0 : (sameDay ? previous.stalledAttempts || 0 : 0) + 1
     : sameDay ? previous.stalledAttempts || 0 : 0;
   const lastHistoryMinute = Math.max(...regularTimes.filter(t => Number(t.slice(0, 2)) >= 8).map(toMinutes));
   const deadlineAt = new Date(targetMs + (lastHistoryMinute - 480 + 65) * MINUTE).toISOString();
@@ -43,30 +59,39 @@ export function planRecovery(state, { now = Date.now(), previous = null, lastSta
     cooldownPending: state.cooldownPending ?? 0, retryablePending,
     lastRun: sameDay ? previous.lastRun || null : null,
     pending: state.pending, available: state.available, queuedCandidates: state.queuedCandidates || 0,
-    boards: state.boards || [], overdue: !complete && now >= Date.parse(deadlineAt) };
-  if (complete) return { ...common, status: 'complete', nextRunAt: null, due: false, reason: 'current-window-complete' };
+    boards: state.boards || [], overdue: now >= Date.parse(deadlineAt) && (!historyComplete ||
+      (!metadataComplete && !(Date.parse(state.metadata?.cutoff) > targetMs))) };
+  const done = () => ({ ...common, status: 'complete', nextRunAt: null, due: false, reason: 'current-window-complete' });
+  if (complete && discoveryAt === null) return done();
 
   // 末轮之前由主任务接力，补偿不占用主任务前的 65 分钟窗口。
   let next = Math.max(now, Date.parse(deadlineAt));
   const reasons = [];
   const defer = (value, reason) => { if (Number.isFinite(value) && value > next) { next = value; reasons.push(reason); } };
   defer(Date.parse(lastStartedAt) + 65 * MINUTE, 'minimum-interval');
-  if (sameDay && !attempted) defer(Date.parse(previous.nextRunAt), 'scheduled-retry');
+  if (sameDay && !attempted && !previous.discoveryPlanned && previous.reason !== 'repository-cooldown'
+      && (!previous.metadata?.cutoff || previous.metadata.cutoff === state.metadata?.cutoff)) defer(Date.parse(previous.nextRunAt), 'scheduled-retry');
   if (attempted) defer(now + 65 * 2 ** Math.min(Math.max(0, stalledAttempts - 1), 2) * MINUTE, 'backoff');
   defer(Date.parse(state.retryAfter), 'upstream-retry-after');
   if (state.quota?.remaining <= 100) defer(Date.parse(state.quota.resetAt) + MINUTE, 'quota-reset');
-  const candidates = [...(state.pendingRepositories || []), ...(state.metadataPendingRepositories || [])];
-  if (candidates.length && !candidates.some(p => p.verifyMetadata || !(Date.parse(p.retryAt) > now))) {
-    defer(Math.min(...candidates.map(p => Date.parse(p.retryAt))), 'repository-cooldown');
-  }
-  const localDay = Math.floor((next + 480 * MINUTE) / DAY) * DAY - 480 * MINUTE;
+  const candidates = [...(state.pendingRepositories || []), ...(state.metadataPendingRepositories || []),
+    ...(state.deferredMetadata || [])];
+  const cooling = candidates.length && !state.metadata?.retryablePending
+    && !candidates.some(p => p.verifyMetadata || !(Date.parse(p.retryAt) > now));
+  const retryAt = cooling ? Math.min(...candidates.map(p => Date.parse(p.retryAt))) : Infinity;
+  const discoveryPlanned = discoveryAt !== null && (complete || discoveryAt < retryAt);
+  if (discoveryPlanned) defer(discoveryAt, 'daytime-discovery');
+  else if (cooling) defer(retryAt, 'repository-cooldown');
+  const localDay = metadataDayStart(next);
   const upcoming = regularTimes.flatMap(t => [localDay + toMinutes(t) * MINUTE, localDay + DAY + toMinutes(t) * MINUTE])
     .filter(t => t >= next).sort((a, b) => a - b)[0];
   if (upcoming - next < 65 * MINUTE) defer(upcoming + 65 * MINUTE, 'reserve-regular-round');
-  return { ...common, status: common.overdue ? 'overdue' : 'retry-pending', due: next <= now,
+  if (complete && next >= metadataDayStart(now) + DAY) return done();
+  return { ...common, status: complete ? 'complete' : common.overdue ? 'overdue' : 'retry-pending', due: next <= now,
+    discoveryPlanned,
     nextRunAt: new Date(next).toISOString(),
     // 兜底原因按实际剩下的那个轴来写，历史已齐时不再误报 history-pending。
-    reason: reasons.at(-1) || (!historyComplete ? 'history-pending' : 'metadata-pending'),
+    reason: reasons.at(-1) || (discoveryPlanned ? 'daytime-discovery' : !historyComplete ? 'history-pending' : 'metadata-pending'),
     // 计划只携带可执行时刻与一段样本；整份缺口清单没有读者，全量内嵌曾把状态文件撑到 2.7 MB。
     pendingRepositories: candidates.slice(0, CANDIDATE_SAMPLE), pendingRepositoryCount: candidates.length };
 }

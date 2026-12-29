@@ -10,6 +10,7 @@ import { discoverySearchPlan, classifyRepositoryDetails, translateWithProvider, 
 import { attachPushHistory, reconcileRepositoryState } from '../src/data/repository-state.js';
 import { isExcludedRepository } from '../src/data/repository-exclusions.js';
 import { BUSINESS_SEED_REPOSITORIES } from '../src/data/business-seeds.js';
+import { metadataDayStart, metadataTotals } from '../src/data/collection-coverage.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DAY_MS = 86_400_000;
@@ -223,6 +224,7 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
   // Product scope is a rolling three-year creation window: every run prunes
   // repositories that have aged out, together with their star history.
   const scopeNow = Date.parse(startedAt);
+  const daytime = discover && !harvest && discoveryPriority === 'today';
   let pruned = 0;
   for (const [key, repo] of [...repos.entries()]) {
     if (repo.availability === 'available' && repo.createdAt && !withinScope(repo.createdAt, scopeNow)) {
@@ -353,7 +355,7 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
     return true;
   }
   // 先消费已发现但尚未正式收录的候选；重新核实当前公开状态，不伪造采样时间。
-  if ((discover || harvest || seedRepositories.length) && maxNewRepositories > 0) {
+  if (!daytime && (discover || harvest || seedRepositories.length) && maxNewRepositories > 0) {
     for (const [key, candidate] of [...deferred.entries()]) {
       if (!discover && !harvest && !seedKeys.has(key)) continue;
       if (newlyAdmitted >= maxNewRepositories || !canRequest('core')) break;
@@ -449,7 +451,10 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
   if (discover && !harvest && newlyAdmitted < maxNewRepositories) {
     const previousDiscovery = new Map((snapshot.coverage?.discovery || []).map(item => [item.id, item]));
     const recentPriority = item => discoveryPriority === 'recent' && item.id.startsWith('recent-') ? Number(item.days) : 100;
-    const plan = discoveryQueries(startedAt).sort((a, b) => recentPriority(a) - recentPriority(b) ||
+    // 日间只取北京时间今天新建的公开仓库首页，保留凌晨大范围发现的轮转进度和候选队列。
+    const plan = daytime ? [{ id: 'today', kind: 'today',
+      query: `created:>=${new Date(metadataDayStart(scopeNow)).toISOString().replace('.000Z', 'Z')} is:public` }]
+      : discoveryQueries(startedAt).sort((a, b) => recentPriority(a) - recentPriority(b) ||
       (Date.parse(previousDiscovery.get(a.id)?.completedAt) || 0) - (Date.parse(previousDiscovery.get(b.id)?.completedAt) || 0));
     for (const item of plan) {
       if (newlyAdmitted >= maxNewRepositories) break;
@@ -474,6 +479,11 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
           const fetchedAt = iso(now());
           for (const item of result.items) {
             if (isNonPublic(item)) { warn('Non-public discovery result excluded.'); continue; }
+            if (daytime) {
+              if (newlyAdmitted >= maxNewRepositories) break;
+              const created = Date.parse(item.created_at);
+              if (!(created >= metadataDayStart(scopeNow) && created <= Date.parse(fetchedAt))) continue;
+            }
             // Defense in depth: results outside the rolling three-year
             // creation scope never enter the registry, even if a query leaks them.
             if (item.created_at && !withinScope(item.created_at, scopeNow)) continue;
@@ -555,12 +565,13 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
   }
   const projects = [...repos.values()].sort((a, b) => a.fullName.localeCompare(b.fullName));
   const pending = projects.filter((repo) => !repo.fetchedAt && repo.availability !== 'unavailable').length;
-  const stoppedEarly = halted || requests >= budget || !canRequest('core') || (discover && !canRequest('search'));
+  const searched = daytime && Boolean(discovery[0]?.attemptedAt);
+  const stoppedEarly = halted || (!searched && (requests >= budget || !canRequest('core') || (discover && !canRequest('search'))));
   if (stoppedEarly) warn('Collection stopped at a request/time budget or upstream error; later runs resume with the oldest successful samples first.');
-  if (!refreshed.size) warn('No repository metadata was collected; previous successful collection time is unchanged.');
-  const result = !refreshed.size ? 'failed' : failures || unavailable || stoppedEarly || pending || eligible.length > limit ? 'partial' : 'success';
+  if (!refreshed.size && !searched) warn('No repository metadata was collected; previous successful collection time is unchanged.');
+  const result = !refreshed.size && !searched ? 'failed' : failures || unavailable || stoppedEarly || pending || eligible.length > limit ? 'partial' : 'success';
   return {
-    exitCode: refreshed.size ? 0 : 1,
+    exitCode: result === 'failed' ? 1 : 0,
     snapshot: {
       ...snapshot, schemaVersion: 1, source: 'cached', fetchedAt: latestSuccess || snapshot.fetchedAt || null,
       projects, discoveryQueue: [...deferred.values()].sort((a, b) => String(a.discoveredAt).localeCompare(String(b.discoveredAt))),
@@ -575,8 +586,9 @@ export async function syncData({ snapshot, history = {}, fetchImpl = fetch,
         discoveryAdmission: { limit: Number.isFinite(maxNewRepositories) ? maxNewRepositories : null,
           admitted: newlyAdmitted, queued: deferred.size, rejected: rejectedCandidates, identityReplacements,
           paused: newlyAdmitted >= maxNewRepositories },
-        discovery: discover && !harvest ? discovery : snapshot.coverage?.discovery || [],
-        discoveryAt: discover && !harvest ? startedAt : snapshot.coverage?.discoveryAt || null,
+        ...(searched && { daytimeDiscovery: discovery[0] }),
+        discovery: discover && !harvest && !daytime ? discovery : snapshot.coverage?.discovery || [],
+        discoveryAt: discover && !harvest && !daytime ? startedAt : snapshot.coverage?.discoveryAt || null,
         harvest: harvest ? harvestCoverage : snapshot.coverage?.harvest || null,
         note: 'Tracked repositories are limited to a rolling three-year creation window; star-sorted discovery is not a global growth ranking.' },
       sync: { startedAt, result, requests, refreshed: refreshed.size, failures, unavailable, retryAfter },
@@ -919,7 +931,10 @@ async function runSyncWithStore(options, primary) {
       primary?.saveHistory(state.history);
       primary?.saveActivity(state.starActivity);
       primary?.saveSnapshot(checkpointSnapshot);
-      console.log(JSON.stringify({ stage: 'metadata-checkpoint', requests: state.requests, refreshed: state.refreshed }));
+      const at = Date.now();
+      const available = state.projects.filter(p => p.availability === 'available' && p.fetchedAt && withinScope(p.createdAt, at));
+      console.log(JSON.stringify({ stage: 'metadata-checkpoint', requests: state.requests, refreshed: state.refreshed,
+        at: new Date(at).toISOString(), metadata: metadataTotals(available, at).metrics }));
     } : null });
   activity = outcome.starActivity;
   if (!options.dry) {
@@ -981,6 +996,7 @@ async function runSyncWithStore(options, primary) {
     await writeDataManifest();
   }
   return { requests: activityRequests + outcome.snapshot.sync.requests + probeRequests, exitCode: outcome.exitCode, result: outcome.snapshot.sync.result,
+    admitted: outcome.snapshot.coverage.discoveryAdmission.admitted,
     unavailable: outcome.snapshot.sync.unavailable, failures: outcome.snapshot.sync.failures, retryAfter };
 }
 

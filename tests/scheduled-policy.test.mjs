@@ -125,6 +125,68 @@ test('真实采集队列先核验重点再采更旧的普通工程，保留 core
   }
 });
 
+test('白天和晚间只用空闲预算搜索今日公开工程，保留凌晨队列并为新增工程补历史', async () => {
+  for (const profile of ['hot', 'recovery']) {
+    const now = Date.parse('2026-11-09T09:15:00Z');
+    const current = state({ extraMetadataPendingRepositories: [], metadata: { pending: 0, totalPending: 0, retryablePending: 0 } });
+    const queued = { fullName: 'test/yesterday', createdAt: '2026-11-08T15:59:59Z' };
+    const coverage = { discovery: [{ id: 'recent-3' }], discoveryAt: '2026-11-08T23:00:00Z' };
+    const item = (id, created_at, extra) => ({ id, created_at, full_name: 'test/repo' + id, stargazers_count: 12, ...extra });
+    let searched = false;
+    const result = await runScheduledSync({ profile, inspect: async () => current, now: () => now, report: () => {},
+      readQuota: async () => ({ remaining: 103, resetAt: new Date(now + 3600000).toISOString() }),
+      collect: async options => {
+        assert.equal(options.budget, 1);
+        assert.equal(options.maxNewRepositories, 2);
+        assert.equal(options.translate, false);
+        const outcome = await syncData({ ...options, snapshot: { projects: [], discoveryQueue: [queued], coverage },
+          now: () => new Date(now).toISOString(), fetchImpl: async url => {
+            assert.equal(searched, false);
+            searched = true;
+            assert.equal(new URL(url).searchParams.get('q'), 'created:>=2026-11-08T16:00:00Z is:public');
+            return Response.json({ total_count: 5, items: [item(1, queued.createdAt),
+              item(2, '2026-11-08T16:00:00Z', { private: true }), item(3, '2026-11-08T16:00:00Z'),
+              item(4, '2026-11-09T01:01:00Z'), item(5, '2026-11-09T02:01:00Z')] });
+          } });
+        const saved = outcome.snapshot;
+        assert.deepEqual(saved.projects.map(p => p.githubId), [3, 4]);
+        assert.deepEqual(saved.discoveryQueue, [queued]);
+        assert.deepEqual(saved.coverage.discovery, coverage.discovery);
+        assert.equal(saved.coverage.discoveryAt, coverage.discoveryAt);
+        current.lastDaytimeDiscoveryAt = saved.coverage.daytimeDiscovery.attemptedAt;
+        return { requests: saved.sync.requests, admitted: saved.coverage.discoveryAdmission.admitted, exitCode: outcome.exitCode };
+      },
+      fill: async options => {
+        if (searched) assert.equal(options.maxRequests, 2);
+        return { requests: searched ? 2 : 0, reason: 'complete' };
+      } });
+    assert.equal(result.requests, 3);
+    assert.equal(result.usableRemaining, 0);
+    assert.equal(result.exitCode, 0);
+  }
+});
+
+test('存在待更新工程、冷却窗口未过或额度不足时不发起额外搜索', async () => {
+  const metadata = { pending: 0, totalPending: 0, retryablePending: 0 };
+  for (const extra of [{ pending: 1 }, { metadata: { ...metadata, totalPending: 3, retryablePending: 3 } },
+    { lastDaytimeDiscoveryAt: new Date(NOW - 3600000).toISOString() }, { budget: 1 }, { staleWindow: true }]) {
+    const current = state({ metadata, extraMetadataPendingRepositories: [], ...extra });
+    await runScheduledSync({ budget: extra.budget, inspect: async () => current, now: () => NOW, report: () => {},
+      fill: async () => ({ requests: 0, reason: 'complete' }),
+      collect: async () => assert.fail('不应额外发现') });
+  }
+});
+
+test('新工程搜索没有返回结果也记录检查时刻，保留上一次有效工程采样时间', async () => {
+  const fetchedAt = '2026-11-09T00:00:00Z';
+  const result = await syncData({ snapshot: { projects: [], fetchedAt }, now: () => new Date(NOW).toISOString(),
+    discover: true, discoveryPages: 1, discoveryPriority: 'today', metadataNames: [], budget: 1,
+    fetchImpl: async () => Response.json({ items: [], total_count: 0 }) });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.snapshot.fetchedAt, fetchedAt);
+  assert.equal(result.snapshot.coverage.daytimeDiscovery.attemptedAt, new Date(NOW).toISOString());
+});
+
 test('补偿元数据收到限流后不再启动增星请求', async () => {
   const current = state({pending: 1,metadata: {pending: 1},metadataPendingRepositories: [{fullName:'a/one'}]});
   const result = await runScheduledSync({profile:'recovery',inspect: async () => current, now: () => NOW, report: () => {},
